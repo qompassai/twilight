@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "twilight"
+abstract: "A local-engines front desk: a Rust MCP server that detects, catalogs, and drives the local model engines on a machine."
+authors:
+  - name: "Qompass AI"
+version: 0.1.0
+date-released: 2026-12-01
+repository-code: "https://github.com/qompassai/twilight"
+license: Apache-2.0
