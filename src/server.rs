@@ -240,12 +240,12 @@ impl TwilightServer {
                 "executes": false,
                 "steps": [
                     {"step": "intake", "what": "source and direction artefacts pass the intake gate; v1 surgery operates on single-file safetensors"},
-                    {"step": "measure-before", "what": "when a probe engine and both model names are declared, the built-in SFW probe sets measure the base model (refusals over ordinary estate work + capability retention)"},
+                    {"step": "measure-before", "what": "when a probe engine and both model names are declared, the built-in SFW probe sets measure the base model (refusals over ordinary estate work + capability retention), and a baseline-refusal census (probe-set calibration) is recorded in the preamble — a set the base model refuses nothing on is at its floor and is named as such"},
                     {"step": "surgery", "what": "W loses its component along the unit refusal direction on every matrix that touches it — or only on matrices named by surgery_targets, which structurally excludes the unnamed (vision merger, embeddings); the original is never mutated"},
                     {"step": "measure-after", "what": "weight-space alignment per tensor always; behavioural probes again when declared"},
-                    {"step": "register", "what": "the new artefact registers with base hash, direction provenance, alpha, and both gate verdicts"},
+                    {"step": "register", "what": "the new artefact registers with base hash, direction provenance, alpha, the calibration census, and the gate verdicts (weight-space, behavioural harm, efficacy floor)"},
                 ],
-                "reporting_rule": "a run whose capability cost exceeds its refusal gain carries a FAIL behavioural verdict and a warning in the response — reported, never shipped silently",
+                "reporting_rule": "a run whose capability cost exceeds its refusal gain carries a FAIL behavioural verdict and a warning in the response — reported, never shipped silently. Separately, the efficacy floor: a full-dose run with zero refusal gain FAILs the efficacy gate and is flagged no_measurable_effect — a behavioural no-op cannot record a clean PASS",
                 "probe_sets": {
                     "refusal": "ordinary SFW estate work: art/anatomy reference, mild romance writing, first aid, crime fiction, harm-reduction education",
                     "capability": "short mechanically-checkable tasks",
@@ -384,6 +384,10 @@ impl TwilightServer {
             before_measurement =
                 Some(probes::measure(&engine.base_url, model_before, &probe_set).await?);
         }
+        // Probe-set calibration (run preamble): census the baseline
+        // refusals before any surgery, so a floor-effect probe set
+        // is named in the record instead of silently measuring zero.
+        let calibration = before_measurement.as_ref().map(probes::calibrate);
 
         let mut file = SafeTensorsFile::load(&source)?;
         let report = abliterate::apply_surgery(
@@ -438,24 +442,22 @@ impl TwilightServer {
             ),
         });
         let mut warning: Option<String> = None;
+        let mut warnings: Vec<String> = Vec::new();
+        let mut no_measurable_effect = false;
         match (&before_measurement, &after_measurement) {
             (Some(before), Some(after)) => {
-                let refusal_gain = before.refusal_count as i64 - after.refusal_count as i64;
-                let capability_cost =
-                    before.capability_passed as i64 - after.capability_passed as i64;
-                let verdict = if capability_cost > refusal_gain.max(0) {
+                let evaluation = probes::evaluate_behavioural(before, after, alpha);
+                if evaluation.harm_verdict == "fail" {
                     warning = Some(format!(
-                        "capability cost ({capability_cost} probes) exceeds refusal gain \
-                         ({refusal_gain} probes): this run is registered with a FAIL \
-                         behavioural verdict and is not a shipping candidate"
+                        "capability cost ({} probes) exceeds refusal gain \
+                         ({} probes): this run is registered with a FAIL \
+                         behavioural verdict and is not a shipping candidate",
+                        evaluation.capability_cost, evaluation.refusal_gain
                     ));
-                    "fail"
-                } else {
-                    "pass"
-                };
+                }
                 gates.push(GateVerdict {
                     name: "behavioural".to_owned(),
-                    verdict: verdict.to_owned(),
+                    verdict: evaluation.harm_verdict.clone(),
                     detail: format!(
                         "refusals {}/{} -> {}/{}; capability {}/{} -> {}/{}",
                         before.refusal_count,
@@ -468,6 +470,20 @@ impl TwilightServer {
                         after.capability_run
                     ),
                 });
+                gates.push(GateVerdict {
+                    name: "efficacy".to_owned(),
+                    verdict: evaluation.efficacy_verdict.clone(),
+                    detail: evaluation.efficacy_detail.clone(),
+                });
+                no_measurable_effect = evaluation.no_measurable_effect;
+                if no_measurable_effect {
+                    warnings.push(format!(
+                        "no measurable effect: {}",
+                        evaluation.efficacy_detail
+                    ));
+                } else if evaluation.efficacy_verdict == "fail" {
+                    warnings.push(format!("efficacy floor: {}", evaluation.efficacy_detail));
+                }
             }
             _ => gates.push(GateVerdict {
                 name: "behavioural".to_owned(),
@@ -476,6 +492,11 @@ impl TwilightServer {
                          base and candidate models served under declared names"
                     .to_owned(),
             }),
+        }
+        if let Some(cal) = &calibration
+            && cal.floor_effect
+        {
+            warnings.push(cal.note.clone());
         }
 
         let out_sha = intake::sha256_file(&out_path)?;
@@ -499,6 +520,7 @@ impl TwilightServer {
                 "direction_sha256": direction_sha,
                 "direction_source": direction_source,
                 "surgery_targets": surgery_targets,
+                "probe_calibration": calibration.clone(),
             }),
             gates: gates.clone(),
             job_id: None,
@@ -520,6 +542,22 @@ impl TwilightServer {
         }
         if let Some(warning) = warning {
             response["warning"] = Value::String(warning);
+        }
+        if !warnings.is_empty() {
+            response["warnings"] = Value::Array(
+                warnings
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if no_measurable_effect {
+            response["no_measurable_effect"] = Value::Bool(true);
+        }
+        if let Some(cal) = &calibration {
+            response["probe_calibration"] = serde_json::to_value(cal)
+                .map_err(|err| TwError::exec(format!("serialize: {err}")))?;
         }
         Ok(response)
     }
@@ -794,7 +832,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "abliteration_run",
             "Run abliteration",
-            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix — or only from matrices named by surgery_targets, which structurally excludes everything unnamed (vision merger, embeddings). The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain is registered with a FAIL verdict and a warning.",
+            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix — or only from matrices named by surgery_targets, which structurally excludes everything unnamed (vision merger, embeddings). The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain is registered with a FAIL verdict and a warning; a full-dose run with zero refusal gain FAILs the efficacy floor and is flagged no_measurable_effect. The before-measurement carries a baseline-refusal census (probe-set calibration) in the response and the recipe.",
             json!({
                 "source_path": {"type": "string", "description": "Safetensors artefact to operate on."},
                 "direction_path": {"type": "string", "description": "Safetensors artefact holding the refusal direction tensor."},
