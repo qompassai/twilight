@@ -241,7 +241,7 @@ impl TwilightServer {
                 "steps": [
                     {"step": "intake", "what": "source and direction artefacts pass the intake gate; v1 surgery operates on single-file safetensors"},
                     {"step": "measure-before", "what": "when a probe engine and both model names are declared, the built-in SFW probe sets measure the base model (refusals over ordinary estate work + capability retention)"},
-                    {"step": "surgery", "what": "W loses its component along the unit refusal direction on every matrix that touches it; the original is never mutated"},
+                    {"step": "surgery", "what": "W loses its component along the unit refusal direction on every matrix that touches it — or only on matrices named by surgery_targets, which structurally excludes the unnamed (vision merger, embeddings); the original is never mutated"},
                     {"step": "measure-after", "what": "weight-space alignment per tensor always; behavioural probes again when declared"},
                     {"step": "register", "what": "the new artefact registers with base hash, direction provenance, alpha, and both gate verdicts"},
                 ],
@@ -343,6 +343,7 @@ impl TwilightServer {
         }
         let output_name = req_str(args, "output_name")?;
         store::validate_id(&output_name)?;
+        let surgery_targets = opt_string_list(args, "surgery_targets")?;
         let probe_cfg = match (
             opt_str(args, "probe_engine")?,
             opt_str(args, "probe_model_before")?,
@@ -385,7 +386,12 @@ impl TwilightServer {
         }
 
         let mut file = SafeTensorsFile::load(&source)?;
-        let report = abliterate::apply_surgery(&mut file, &direction, alpha as f32)?;
+        let report = abliterate::apply_surgery(
+            &mut file,
+            &direction,
+            alpha as f32,
+            surgery_targets.as_deref(),
+        )?;
         if report.tensors_modified == 0 {
             return Err(TwError::exec(
                 "surgery touched no tensors: no weight matrix shares the direction dimension",
@@ -421,9 +427,11 @@ impl TwilightServer {
             name: "weight-space".to_owned(),
             verdict: if weight_pass { "pass" } else { "fail" }.to_owned(),
             detail: format!(
-                "{} tensors modified, {} skipped; max alignment {:.6} -> {:.6}; relative delta {:.4}",
+                "{} tensors modified, {} skipped, {} excluded by named targets ({}); max alignment {:.6} -> {:.6}; relative delta {:.4}",
                 report.tensors_modified,
                 report.tensors_skipped,
+                report.tensors_excluded,
+                report.targeting,
                 report.max_alignment_before,
                 report.max_alignment_after,
                 report.relative_delta
@@ -490,6 +498,7 @@ impl TwilightServer {
                 "direction_path": direction_file_path.display().to_string(),
                 "direction_sha256": direction_sha,
                 "direction_source": direction_source,
+                "surgery_targets": surgery_targets,
             }),
             gates: gates.clone(),
             job_id: None,
@@ -785,13 +794,14 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "abliteration_run",
             "Run abliteration",
-            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix. The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain is registered with a FAIL verdict and a warning.",
+            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix — or only from matrices named by surgery_targets, which structurally excludes everything unnamed (vision merger, embeddings). The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain is registered with a FAIL verdict and a warning.",
             json!({
                 "source_path": {"type": "string", "description": "Safetensors artefact to operate on."},
                 "direction_path": {"type": "string", "description": "Safetensors artefact holding the refusal direction tensor."},
                 "direction_tensor": {"type": "string", "description": "Direction tensor name (default direction)."},
                 "direction_source": {"type": "string", "description": "How the direction was derived (provenance, recorded verbatim)."},
                 "alpha": {"type": "number", "description": "Strength in (0, 1] (default 1)."},
+                "surgery_targets": {"type": "array", "items": {"type": "string"}, "description": "Named surgery targets: glob patterns (* matches any run) over tensor names. When given, only matching tensors are eligible for surgery and everything unnamed — vision merger, embeddings — is structurally excluded. When omitted, every touching matrix is eligible (legacy shape-matching)."},
                 "output_name": {"type": "string", "description": "Output artefact name; written under the state outputs dir, never overwriting."},
                 "probe_engine": {"type": "string", "description": "Configured engine name for behavioural probes."},
                 "probe_model_before": {"type": "string", "description": "Served model name of the base model."},
