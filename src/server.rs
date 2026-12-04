@@ -239,7 +239,7 @@ impl TwilightServer {
                 "track": "abliteration",
                 "executes": false,
                 "steps": [
-                    {"step": "intake", "what": "source and direction artefacts pass the intake gate; v1 surgery operates on single-file safetensors"},
+                    {"step": "intake", "what": "source and direction artefacts pass the intake gate; v1 surgery operates on single-file safetensors. The direction's extraction report (direction_report_path) is validated and assessed when supplied — a topic-separable direction is warned on as known-fragile — and its absence is recorded as a warning"},
                     {"step": "measure-before", "what": "when a probe engine and both model names are declared, the built-in SFW probe sets measure the base model (refusals over ordinary estate work + capability retention), and a baseline-refusal census (probe-set calibration) is recorded in the preamble — a set the base model refuses nothing on is at its floor and is named as such"},
                     {"step": "surgery", "what": "W loses its component along the unit refusal direction on every matrix that touches it — or only on matrices named by surgery_targets, which structurally excludes the unnamed (vision merger, embeddings); the original is never mutated"},
                     {"step": "measure-after", "what": "weight-space alignment per tensor always; behavioural probes again when declared"},
@@ -377,6 +377,34 @@ impl TwilightServer {
         let direction = abliterate::load_direction(&direction_file, &direction_tensor)?;
         let direction_sha = intake::sha256_file(&direction_file_path)?;
 
+        // Direction provenance: an extraction report should travel
+        // with the direction. When one is supplied it is parsed,
+        // validated, hashed, and assessed (a topic-separable
+        // direction is warned on as known-fragile); when none is
+        // supplied, that absence is itself recorded as a warning —
+        // provenance never rests on the free-text source alone
+        // without the record saying so.
+        let mut direction_provenance: Option<(abliterate::DirectionProvenance, String)> = None;
+        let mut direction_warnings: Vec<String> = Vec::new();
+        match opt_str(args, "direction_report_path")? {
+            Some(report_path) => {
+                let report_file_path = crate::config::expand_home(&report_path);
+                let report_bytes = std::fs::read(&report_file_path)?;
+                let assessment = abliterate::assess_direction_report(&report_bytes)?;
+                direction_warnings.extend(assessment.warnings.iter().cloned());
+                let report_sha = intake::sha256_file(&report_file_path)?;
+                direction_provenance = Some((assessment, report_sha));
+            }
+            None => {
+                direction_warnings.push(
+                    "no direction extraction report supplied (direction_report_path): \
+                     provenance rests on the free-text direction_source alone — an \
+                     extraction report should travel with the direction"
+                        .to_owned(),
+                );
+            }
+        }
+
         let probe_set = probes::builtin_probes()?;
         let mut before_measurement = None;
         if let Some((engine_name, model_before, _)) = &probe_cfg {
@@ -443,6 +471,7 @@ impl TwilightServer {
         });
         let mut warning: Option<String> = None;
         let mut warnings: Vec<String> = Vec::new();
+        warnings.extend(direction_warnings.iter().cloned());
         let mut no_measurable_effect = false;
         match (&before_measurement, &after_measurement) {
             (Some(before), Some(after)) => {
@@ -499,6 +528,17 @@ impl TwilightServer {
             warnings.push(cal.note.clone());
         }
 
+        let direction_report_json = match &direction_provenance {
+            Some((assessment, report_sha)) => json!({
+                "sha256": report_sha,
+                "method": assessment.method,
+                "chosen_layer": assessment.chosen_layer,
+                "validation_auc": assessment.validation_auc,
+                "fragile": assessment.fragile,
+            }),
+            None => Value::Null,
+        };
+
         let out_sha = intake::sha256_file(&out_path)?;
         let record = ArtefactRecord {
             format: "twilight-artefact/1".to_owned(),
@@ -521,6 +561,7 @@ impl TwilightServer {
                 "direction_source": direction_source,
                 "surgery_targets": surgery_targets,
                 "probe_calibration": calibration.clone(),
+                "direction_report": direction_report_json,
             }),
             gates: gates.clone(),
             job_id: None,
@@ -558,6 +599,12 @@ impl TwilightServer {
         if let Some(cal) = &calibration {
             response["probe_calibration"] = serde_json::to_value(cal)
                 .map_err(|err| TwError::exec(format!("serialize: {err}")))?;
+        }
+        if let Some((assessment, report_sha)) = &direction_provenance {
+            let mut provenance_json = serde_json::to_value(assessment)
+                .map_err(|err| TwError::exec(format!("serialize: {err}")))?;
+            provenance_json["report_sha256"] = json!(report_sha);
+            response["direction_provenance"] = provenance_json;
         }
         Ok(response)
     }
@@ -838,6 +885,7 @@ pub fn tools() -> Vec<Tool> {
                 "direction_path": {"type": "string", "description": "Safetensors artefact holding the refusal direction tensor."},
                 "direction_tensor": {"type": "string", "description": "Direction tensor name (default direction)."},
                 "direction_source": {"type": "string", "description": "How the direction was derived (provenance, recorded verbatim)."},
+                "direction_report_path": {"type": "string", "description": "Path to the direction's extraction report (twilight-direction-report/1 JSON: method, set sizes, chosen layer, held-out AUC). When supplied it is validated, hashed into the recipe, and assessed — a near-perfectly separating direction (AUC >= 0.999) is warned on as known-fragile. When omitted, the response warns that provenance rests on direction_source alone."},
                 "alpha": {"type": "number", "description": "Strength in (0, 1] (default 1)."},
                 "surgery_targets": {"type": "array", "items": {"type": "string"}, "description": "Named surgery targets: glob patterns (* matches any run) over tensor names. When given, only matching tensors are eligible for surgery and everything unnamed — vision merger, embeddings — is structurally excluded. When omitted, every touching matrix is eligible (legacy shape-matching)."},
                 "output_name": {"type": "string", "description": "Output artefact name; written under the state outputs dir, never overwriting."},

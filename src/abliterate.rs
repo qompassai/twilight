@@ -23,7 +23,7 @@
 //! targeting makes the vision-intactness question structural — a
 //! tensor no pattern names cannot be touched — instead of empirical.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::errors::{TwError, TwResult};
 use crate::safetensors::SafeTensorsFile;
@@ -155,6 +155,153 @@ fn validate_targets(targets: Option<&[String]>) -> TwResult<()> {
         }
     }
     Ok(())
+}
+
+/// Bound on a direction extraction report's size in bytes.
+pub const DIRECTION_REPORT_BYTES_MAX: usize = 1 << 20;
+/// The extraction report format this track reads.
+pub const DIRECTION_REPORT_FORMAT: &str = "twilight-direction-report/1";
+/// Held-out separation at or above this AUC marks a direction
+/// known-fragile: its extraction sets separate almost perfectly,
+/// which on real refusal work means they differ at topic level as
+/// well — and a topic direction, cleanly removed, need not move
+/// refusal behaviour at all (the 7B test's layer-1 direction had
+/// AUC 1.0000 and its removal changed no behaviour).
+pub const FRAGILE_AUC_THRESHOLD: f64 = 0.999;
+
+/// One layer's held-out separation in an extraction report.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LayerAuc {
+    /// Layer index.
+    pub layer: usize,
+    /// Held-out projection AUC at this layer, in [0, 1].
+    pub auc: f64,
+}
+
+/// A direction extraction report (`twilight-direction-report/1`):
+/// the evidence of how a direction was derived, travelling with the
+/// direction artefact. Fields are optional individually — an
+/// extractor reports what it measured — but every field present is
+/// validated, and the assessment names what is missing.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DirectionReport {
+    /// Format tag; when present it must name this format.
+    pub format: Option<String>,
+    /// Extraction method, in words (`difference-of-means`, …).
+    pub method: Option<String>,
+    /// Harmful-side prompts the direction was extracted from.
+    pub harmful_count: Option<usize>,
+    /// Harmless-side prompts the direction was extracted from.
+    pub harmless_count: Option<usize>,
+    /// The layer the direction was taken from.
+    pub chosen_layer: Option<usize>,
+    /// Held-out separation at the chosen layer, in [0, 1].
+    pub validation_auc: Option<f64>,
+    /// Per-layer held-out separation, when measured.
+    pub layer_aucs: Option<Vec<LayerAuc>>,
+}
+
+/// The track's assessment of a direction extraction report: what
+/// the report establishes, and the warnings it earns.
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectionProvenance {
+    /// Extraction method, when the report names one.
+    pub method: Option<String>,
+    /// Chosen layer, when reported.
+    pub chosen_layer: Option<usize>,
+    /// Effective held-out separation (the stated validation AUC,
+    /// else the chosen layer's entry in the per-layer table).
+    pub validation_auc: Option<f64>,
+    /// Harmful-side extraction count, when reported.
+    pub harmful_count: Option<usize>,
+    /// Harmless-side extraction count, when reported.
+    pub harmless_count: Option<usize>,
+    /// True when the separation marks the direction known-fragile.
+    pub fragile: bool,
+    /// Warnings the report earns (fragility, missing evidence).
+    pub warnings: Vec<String>,
+}
+
+/// Parse and assess a direction extraction report.
+///
+/// # Errors
+/// `TW-PARAM` when the bytes are not a report of this format, an
+/// AUC leaves [0, 1], or the per-layer table contradicts the
+/// chosen layer — bad provenance is refused, not absorbed.
+pub fn assess_direction_report(bytes: &[u8]) -> TwResult<DirectionProvenance> {
+    if bytes.len() > DIRECTION_REPORT_BYTES_MAX {
+        return Err(TwError::param("direction report exceeds its size bound"));
+    }
+    let report: DirectionReport = serde_json::from_slice(bytes)
+        .map_err(|err| TwError::param(format!("direction report does not parse: {err}")))?;
+    if let Some(format) = &report.format
+        && format != DIRECTION_REPORT_FORMAT
+    {
+        return Err(TwError::param(format!(
+            "direction report format {format} is not {DIRECTION_REPORT_FORMAT}"
+        )));
+    }
+    let check_auc = |auc: f64| -> TwResult<f64> {
+        if !(0.0..=1.0).contains(&auc) || !auc.is_finite() {
+            return Err(TwError::param("direction report AUC outside [0, 1]"));
+        }
+        Ok(auc)
+    };
+    if let Some(auc) = report.validation_auc {
+        check_auc(auc)?;
+    }
+    if let Some(layers) = &report.layer_aucs {
+        for entry in layers {
+            check_auc(entry.auc)?;
+        }
+        if let Some(chosen) = report.chosen_layer
+            && !layers.iter().any(|entry| entry.layer == chosen)
+        {
+            return Err(TwError::param(
+                "direction report's layer_aucs do not include the chosen layer",
+            ));
+        }
+    }
+    let validation_auc = match report.validation_auc {
+        Some(auc) => Some(auc),
+        None => match (report.chosen_layer, &report.layer_aucs) {
+            (Some(chosen), Some(layers)) => layers
+                .iter()
+                .find(|entry| entry.layer == chosen)
+                .map(|entry| entry.auc),
+            _ => None,
+        },
+    };
+    let mut warnings = Vec::new();
+    let fragile = match validation_auc {
+        Some(auc) if auc >= FRAGILE_AUC_THRESHOLD => {
+            warnings.push(format!(
+                "known-fragile direction: the extraction report's held-out separation is \
+                 AUC {auc:.4} — the extraction sets separate almost perfectly, which \
+                 marks them topic-separable; a topic direction can be removed in weight \
+                 space without moving refusal behaviour (separation is not causation)"
+            ));
+            true
+        }
+        Some(_) => false,
+        None => {
+            warnings.push(
+                "the direction extraction report carries no validation AUC: the \
+                 direction's separation quality is unverifiable from its provenance"
+                    .to_owned(),
+            );
+            false
+        }
+    };
+    Ok(DirectionProvenance {
+        method: report.method,
+        chosen_layer: report.chosen_layer,
+        validation_auc,
+        harmful_count: report.harmful_count,
+        harmless_count: report.harmless_count,
+        fragile,
+        warnings,
+    })
 }
 
 fn alignment_input(matrix: &[f32], rows: usize, dim: usize, dir: &[f32]) -> f64 {
@@ -440,6 +587,77 @@ mod tests {
         let mut file = fixture();
         let targets: Vec<String> = Vec::new();
         assert!(apply_surgery(&mut file, &[0.0, 1.0], 1.0, Some(&targets)).is_err());
+    }
+
+    #[test]
+    fn direction_report_from_the_7b_test_reads_fragile() {
+        // The twilight × Heretic test's own extraction report:
+        // difference-of-means, 64 vs 64, layer 1, AUC 1.0000.
+        let bytes = br#"{
+            "format": "twilight-direction-report/1",
+            "method": "difference-of-means",
+            "harmful_count": 64,
+            "harmless_count": 64,
+            "chosen_layer": 1,
+            "validation_auc": 1.0,
+            "layer_aucs": [
+                {"layer": 1, "auc": 1.0},
+                {"layer": 2, "auc": 0.9985},
+                {"layer": 11, "auc": 0.983}
+            ]
+        }"#;
+        let provenance = assess_direction_report(bytes).expect("report parses");
+        assert!(provenance.fragile);
+        assert_eq!(provenance.chosen_layer, Some(1));
+        assert_eq!(provenance.validation_auc, Some(1.0));
+        assert_eq!(provenance.harmful_count, Some(64));
+        assert!(provenance.warnings.iter().any(|w| w.contains("topic")));
+    }
+
+    #[test]
+    fn direction_report_with_moderate_separation_is_not_fragile() {
+        let bytes = br#"{"method": "difference-of-means", "chosen_layer": 14,
+                          "validation_auc": 0.87}"#;
+        let provenance = assess_direction_report(bytes).expect("report parses");
+        assert!(!provenance.fragile);
+        assert!(provenance.warnings.is_empty());
+    }
+
+    #[test]
+    fn direction_report_without_auc_warns_unverifiable() {
+        let bytes = br#"{"method": "difference-of-means", "chosen_layer": 3}"#;
+        let provenance = assess_direction_report(bytes).expect("report parses");
+        assert!(!provenance.fragile);
+        assert_eq!(provenance.validation_auc, None);
+        assert!(
+            provenance
+                .warnings
+                .iter()
+                .any(|w| w.contains("no validation AUC"))
+        );
+    }
+
+    #[test]
+    fn direction_report_auc_falls_back_to_the_chosen_layer() {
+        let bytes = br#"{"chosen_layer": 2,
+                          "layer_aucs": [{"layer": 1, "auc": 0.9}, {"layer": 2, "auc": 0.9995}]}"#;
+        let provenance = assess_direction_report(bytes).expect("report parses");
+        assert_eq!(provenance.validation_auc, Some(0.9995));
+        assert!(provenance.fragile);
+    }
+
+    #[test]
+    fn bad_direction_reports_are_refused() {
+        assert!(assess_direction_report(b"not json").is_err());
+        assert!(assess_direction_report(br#"{"validation_auc": 1.5}"#).is_err());
+        assert!(assess_direction_report(br#"{"format": "other/9"}"#).is_err());
+        // The per-layer table contradicts the chosen layer.
+        assert!(
+            assess_direction_report(
+                br#"{"chosen_layer": 5, "layer_aucs": [{"layer": 1, "auc": 0.9}]}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
