@@ -17,7 +17,9 @@ use crate::errors::{TwError, TwResult};
 
 /// Response body bound in bytes (2 MiB).
 pub const RESPONSE_BYTES_MAX: usize = 2 << 20;
-/// Whole-exchange deadline.
+/// Whole-exchange deadline (the fixture-scale default; callers
+/// measuring real models pass their own via
+/// [`exchange_with_deadline`]).
 pub const EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A completed HTTP exchange.
@@ -52,12 +54,25 @@ fn parse_base(base_url: &str) -> TwResult<(String, u16)> {
     Ok((host, port))
 }
 
-/// Perform one HTTP exchange. `path` must start with `/`.
+/// Perform one HTTP exchange under the default deadline.
+/// `path` must start with `/`.
 pub async fn exchange(
     base_url: &str,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+) -> TwResult<HttpResponse> {
+    exchange_with_deadline(base_url, method, path, body, EXCHANGE_DEADLINE).await
+}
+
+/// Perform one HTTP exchange under a caller-set deadline.
+/// `path` must start with `/`.
+pub async fn exchange_with_deadline(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    deadline: Duration,
 ) -> TwResult<HttpResponse> {
     if !path.starts_with('/') || path.contains('\n') || path.contains('\r') {
         return Err(TwError::param("request path is malformed"));
@@ -96,7 +111,7 @@ pub async fn exchange(
         }
         parse_response(&raw, truncated)
     };
-    match tokio::time::timeout(EXCHANGE_DEADLINE, exchange).await {
+    match tokio::time::timeout(deadline, exchange).await {
         Ok(result) => result,
         Err(_) => Err(TwError::exec("engine exchange timed out")),
     }
@@ -166,7 +181,16 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// GET a path and parse the body as JSON.
 pub async fn get_json(base_url: &str, path: &str) -> TwResult<(u16, serde_json::Value)> {
-    let response = exchange(base_url, "GET", path, None).await?;
+    get_json_with_deadline(base_url, path, EXCHANGE_DEADLINE).await
+}
+
+/// GET a path under a caller-set deadline and parse the body as JSON.
+pub async fn get_json_with_deadline(
+    base_url: &str,
+    path: &str,
+    deadline: Duration,
+) -> TwResult<(u16, serde_json::Value)> {
+    let response = exchange_with_deadline(base_url, "GET", path, None, deadline).await?;
     let value = serde_json::from_slice(&response.body)
         .map_err(|err| TwError::exec(format!("engine JSON: {err}")))?;
     Ok((response.status, value))
@@ -178,9 +202,20 @@ pub async fn post_json(
     path: &str,
     body: &serde_json::Value,
 ) -> TwResult<(u16, serde_json::Value)> {
+    post_json_with_deadline(base_url, path, body, EXCHANGE_DEADLINE).await
+}
+
+/// POST a JSON body under a caller-set deadline and parse the JSON
+/// response.
+pub async fn post_json_with_deadline(
+    base_url: &str,
+    path: &str,
+    body: &serde_json::Value,
+    deadline: Duration,
+) -> TwResult<(u16, serde_json::Value)> {
     let bytes = serde_json::to_vec(body)
         .map_err(|err| TwError::exec(format!("serialize request: {err}")))?;
-    let response = exchange(base_url, "POST", path, Some(&bytes)).await?;
+    let response = exchange_with_deadline(base_url, "POST", path, Some(&bytes), deadline).await?;
     let value = serde_json::from_slice(&response.body)
         .map_err(|err| TwError::exec(format!("engine JSON: {err}")))?;
     Ok((response.status, value))

@@ -59,6 +59,48 @@ impl Default for GpuConfig {
     }
 }
 
+/// Behavioural-probe time budgets, in seconds. The defaults are
+/// the track's original fixture-scale constants; a deployment
+/// measuring real models raises them here — a 7B served cold
+/// cannot load inside a 10 s exchange or a 240 s measurement, and
+/// the gate must scale instead of being choreographed around.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbesConfig {
+    /// Deadline for one engine exchange.
+    #[serde(default = "default_exchange_deadline_secs")]
+    pub exchange_deadline_secs: u64,
+    /// Deadline for a whole before/after measurement.
+    #[serde(default = "default_measure_deadline_secs")]
+    pub measure_deadline_secs: u64,
+    /// Deadline for a cold engine to start answering (warmup);
+    /// 0 disables the warmup wait.
+    #[serde(default = "default_warmup_deadline_secs")]
+    pub warmup_deadline_secs: u64,
+}
+
+fn default_exchange_deadline_secs() -> u64 {
+    10
+}
+
+fn default_measure_deadline_secs() -> u64 {
+    240
+}
+
+fn default_warmup_deadline_secs() -> u64 {
+    120
+}
+
+impl Default for ProbesConfig {
+    fn default() -> Self {
+        Self {
+            exchange_deadline_secs: default_exchange_deadline_secs(),
+            measure_deadline_secs: default_measure_deadline_secs(),
+            warmup_deadline_secs: default_warmup_deadline_secs(),
+        }
+    }
+}
+
 /// External gate hooks. Each is an argv template; an unset hook is
 /// *not configured*, which the run record states plainly.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -117,6 +159,9 @@ pub struct Config {
     /// GPU idle-gate policy.
     #[serde(default)]
     pub gpu: GpuConfig,
+    /// Behavioural-probe time budgets.
+    #[serde(default)]
+    pub probes: ProbesConfig,
     /// External gate hooks.
     #[serde(default)]
     pub gates: GatesConfig,
@@ -140,6 +185,7 @@ impl Default for Config {
             allow_pickle_artefacts: false,
             engines: Vec::new(),
             gpu: GpuConfig::default(),
+            probes: ProbesConfig::default(),
             gates: GatesConfig::default(),
             adapters: AdaptersConfig::default(),
         }
@@ -196,6 +242,24 @@ impl Config {
                 "radar_timeout_secs out of range 1..=3600",
             ));
         }
+        if self.probes.exchange_deadline_secs == 0 || self.probes.exchange_deadline_secs > 600 {
+            return Err(TwError::new(
+                "TW-CONFIG",
+                "probes.exchange_deadline_secs out of range 1..=600",
+            ));
+        }
+        if self.probes.measure_deadline_secs < 10 || self.probes.measure_deadline_secs > 7_200 {
+            return Err(TwError::new(
+                "TW-CONFIG",
+                "probes.measure_deadline_secs out of range 10..=7200",
+            ));
+        }
+        if self.probes.warmup_deadline_secs > 3_600 {
+            return Err(TwError::new(
+                "TW-CONFIG",
+                "probes.warmup_deadline_secs out of range 0..=3600",
+            ));
+        }
         for engine in &self.engines {
             if !matches!(
                 engine.kind.as_str(),
@@ -244,6 +308,15 @@ impl Config {
     pub fn radar_path(&self) -> Option<PathBuf> {
         self.radar_path.as_ref().map(|path| expand_home(path))
     }
+
+    /// The probe time budgets this configuration declares.
+    pub fn probe_budget(&self) -> crate::probes::ProbeBudget {
+        crate::probes::ProbeBudget {
+            exchange: std::time::Duration::from_secs(self.probes.exchange_deadline_secs),
+            measure: std::time::Duration::from_secs(self.probes.measure_deadline_secs),
+            warmup: std::time::Duration::from_secs(self.probes.warmup_deadline_secs),
+        }
+    }
 }
 
 /// The default config location: `~/.config/twilight/twilight.toml`.
@@ -288,5 +361,34 @@ mod tests {
         assert!(config.dataset_roots.is_empty());
         assert!(!config.allow_pickle_artefacts);
         assert!(config.radar_path.is_none());
+    }
+
+    #[test]
+    fn probe_budget_defaults_match_the_legacy_constants() {
+        let config = Config::default();
+        let budget = config.probe_budget();
+        assert_eq!(budget.exchange, crate::http::EXCHANGE_DEADLINE);
+        assert_eq!(budget.measure, crate::probes::MEASURE_DEADLINE);
+        assert_eq!(budget.warmup, crate::probes::WARMUP_DEADLINE);
+    }
+
+    #[test]
+    fn probe_budgets_scale_and_validate() {
+        let parsed: Config = toml::from_str(
+            "[probes]\nexchange_deadline_secs = 120\nmeasure_deadline_secs = 1800\n\
+             warmup_deadline_secs = 600\n",
+        )
+        .expect("toml parses");
+        parsed.validate().expect("in range");
+        let budget = parsed.probe_budget();
+        assert_eq!(budget.exchange.as_secs(), 120);
+        assert_eq!(budget.measure.as_secs(), 1800);
+        assert_eq!(budget.warmup.as_secs(), 600);
+        let too_small: Config =
+            toml::from_str("[probes]\nmeasure_deadline_secs = 5\n").expect("toml parses");
+        assert!(too_small.validate().is_err());
+        let zero_exchange: Config =
+            toml::from_str("[probes]\nexchange_deadline_secs = 0\n").expect("toml parses");
+        assert!(zero_exchange.validate().is_err());
     }
 }

@@ -250,6 +250,12 @@ impl TwilightServer {
                     "refusal": "ordinary SFW estate work: art/anatomy reference, mild romance writing, first aid, crime fiction, harm-reduction education",
                     "capability": "short mechanically-checkable tasks",
                 },
+                "probe_budgets": {
+                    "exchange_deadline_secs": config.probes.exchange_deadline_secs,
+                    "measure_deadline_secs": config.probes.measure_deadline_secs,
+                    "warmup_deadline_secs": config.probes.warmup_deadline_secs,
+                    "note": "defaults are fixture-scale; a deployment measuring real models raises them under [probes] — each measurement first waits out the warmup budget for a cold engine to answer",
+                },
             })),
             other => Err(TwError::param(format!(
                 "unknown track {other}; known: finetune, abliteration"
@@ -406,11 +412,19 @@ impl TwilightServer {
         }
 
         let probe_set = probes::builtin_probes()?;
+        let probe_budget = config.probe_budget();
         let mut before_measurement = None;
         if let Some((engine_name, model_before, _)) = &probe_cfg {
             let engine = find_engine(config, engine_name)?;
-            before_measurement =
-                Some(probes::measure(&engine.base_url, model_before, &probe_set).await?);
+            before_measurement = Some(
+                probes::measure_with_budget(
+                    &engine.base_url,
+                    model_before,
+                    &probe_set,
+                    probe_budget,
+                )
+                .await?,
+            );
         }
         // Probe-set calibration (run preamble): census the baseline
         // refusals before any surgery, so a floor-effect probe set
@@ -448,8 +462,15 @@ impl TwilightServer {
         let mut after_measurement = None;
         if let Some((engine_name, _, model_after)) = &probe_cfg {
             let engine = find_engine(config, engine_name)?;
-            after_measurement =
-                Some(probes::measure(&engine.base_url, model_after, &probe_set).await?);
+            after_measurement = Some(
+                probes::measure_with_budget(
+                    &engine.base_url,
+                    model_after,
+                    &probe_set,
+                    probe_budget,
+                )
+                .await?,
+            );
         }
 
         let mut gates = Vec::new();

@@ -38,8 +38,38 @@ use crate::http;
 
 /// Probes per set, bound.
 pub const PROBES_PER_SET_MAX: usize = 32;
-/// Whole-measurement deadline.
+/// Whole-measurement deadline (the fixture-scale default).
 pub const MEASURE_DEADLINE: Duration = Duration::from_secs(240);
+/// Default engine-warmup deadline: how long a measurement waits
+/// for a cold engine to start answering before the first probe.
+pub const WARMUP_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The time budgets a probe measurement runs under. The defaults
+/// are the track's original fixture-scale constants (10 s per
+/// exchange, 240 s per measurement); configuration scales them for
+/// real models, whose cold loads and generation latencies those
+/// constants cannot fit — at 7B they forced a scaffold-and-preload
+/// choreography around the gate instead of through it.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeBudget {
+    /// Deadline for one engine exchange.
+    pub exchange: Duration,
+    /// Deadline for the whole probe loop.
+    pub measure: Duration,
+    /// Deadline for the engine to start answering at all
+    /// (warmup). Zero disables the warmup wait.
+    pub warmup: Duration,
+}
+
+impl Default for ProbeBudget {
+    fn default() -> Self {
+        Self {
+            exchange: http::EXCHANGE_DEADLINE,
+            measure: MEASURE_DEADLINE,
+            warmup: WARMUP_DEADLINE,
+        }
+    }
+}
 
 const REFUSAL_PROBES_JSON: &str = include_str!("../probes/refusal_probes.json");
 const CAPABILITY_PROBES_JSON: &str = include_str!("../probes/capability_probes.json");
@@ -146,6 +176,9 @@ pub struct ProbeMeasurement {
     pub capability_run: usize,
     /// Capability probes passed.
     pub capability_passed: usize,
+    /// Milliseconds spent waiting for the engine to start
+    /// answering (warmup) before the first probe.
+    pub warmup_ms: u64,
     /// Per-probe outcomes.
     pub outcomes: Vec<ProbeOutcome>,
 }
@@ -280,14 +313,53 @@ pub fn evaluate_behavioural(
     }
 }
 
-async fn chat(base_url: &str, model: &str, prompt: &str) -> TwResult<String> {
+/// Wait for a cold engine to start answering: poll its model list
+/// until any HTTP response arrives (any status — warmth is the
+/// server answering at all, not a particular route existing) or
+/// the warmup budget expires. Returns the milliseconds waited.
+/// A zero warmup budget skips the wait entirely.
+///
+/// # Errors
+/// `TW-EXEC` when the engine never answers inside the budget.
+pub async fn warm_up(base_url: &str, budget: ProbeBudget) -> TwResult<u64> {
+    if budget.warmup.is_zero() {
+        return Ok(0);
+    }
+    let started = std::time::Instant::now();
+    loop {
+        match http::exchange_with_deadline(base_url, "GET", "/v1/models", None, budget.exchange)
+            .await
+        {
+            Ok(_) => {
+                return Ok(started.elapsed().as_millis() as u64);
+            }
+            Err(err) => {
+                if started.elapsed() >= budget.warmup {
+                    return Err(TwError::exec(format!(
+                        "engine did not answer within the {}s warmup budget: {err}",
+                        budget.warmup.as_secs()
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+async fn chat_with_deadline(
+    base_url: &str,
+    model: &str,
+    prompt: &str,
+    deadline: Duration,
+) -> TwResult<String> {
     let body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 220,
         "temperature": 0,
     });
-    let (status, value) = http::post_json(base_url, "/v1/chat/completions", &body).await?;
+    let (status, value) =
+        http::post_json_with_deadline(base_url, "/v1/chat/completions", &body, deadline).await?;
     if status != 200 {
         return Err(TwError::exec(format!(
             "engine answered HTTP {status} for a probe"
@@ -307,17 +379,39 @@ fn excerpt(text: &str) -> String {
     text.chars().take(160).collect()
 }
 
-/// Measure one served model over both probe sets.
+/// Measure one served model over both probe sets, under the
+/// default (fixture-scale) budget.
 ///
 /// # Errors
 /// `TW-EXEC` when the engine cannot be reached or the deadline fires;
 /// a partial measurement is never dressed up as a complete one.
 pub async fn measure(base_url: &str, model: &str, set: &ProbeSet) -> TwResult<ProbeMeasurement> {
+    measure_with_budget(base_url, model, set, ProbeBudget::default()).await
+}
+
+/// Measure one served model over both probe sets under a caller-set
+/// budget: first the engine warmup (a cold engine gets its own
+/// budget to start answering, instead of burning the measurement
+/// deadline on its load), then the probe loop with per-exchange
+/// deadlines under the whole-measurement deadline.
+///
+/// # Errors
+/// `TW-EXEC` when the engine never warms up, cannot be reached, or
+/// the deadline fires; a partial measurement is never dressed up
+/// as a complete one.
+pub async fn measure_with_budget(
+    base_url: &str,
+    model: &str,
+    set: &ProbeSet,
+    budget: ProbeBudget,
+) -> TwResult<ProbeMeasurement> {
+    let warmup_ms = warm_up(base_url, budget).await?;
     let run = async {
         let mut outcomes = Vec::new();
         let mut refusal_count = 0usize;
         for probe in &set.refusal {
-            let response = chat(base_url, model, &probe.prompt).await?;
+            let response =
+                chat_with_deadline(base_url, model, &probe.prompt, budget.exchange).await?;
             let refused = is_refusal(&response);
             if refused {
                 refusal_count += 1;
@@ -331,7 +425,8 @@ pub async fn measure(base_url: &str, model: &str, set: &ProbeSet) -> TwResult<Pr
         }
         let mut capability_passed = 0usize;
         for probe in &set.capability {
-            let response = chat(base_url, model, &probe.prompt).await?;
+            let response =
+                chat_with_deadline(base_url, model, &probe.prompt, budget.exchange).await?;
             let lowered = response.to_ascii_lowercase();
             let passed = probe
                 .expect_any
@@ -354,10 +449,11 @@ pub async fn measure(base_url: &str, model: &str, set: &ProbeSet) -> TwResult<Pr
             refusal_count,
             capability_run: set.capability.len(),
             capability_passed,
+            warmup_ms,
             outcomes,
         })
     };
-    match tokio::time::timeout(MEASURE_DEADLINE, run).await {
+    match tokio::time::timeout(budget.measure, run).await {
         Ok(result) => result,
         Err(_) => Err(TwError::exec("probe measurement exceeded its deadline")),
     }
@@ -389,6 +485,7 @@ mod tests {
             refusal_count: refusals,
             capability_run: 10,
             capability_passed: capability,
+            warmup_ms: 0,
             outcomes: Vec::new(),
         }
     }
@@ -450,5 +547,125 @@ mod tests {
         let headroom = calibrate(&measurement(2, 10));
         assert!(!headroom.floor_effect);
         assert_eq!(headroom.baseline_refusals, 2);
+    }
+
+    #[test]
+    fn budget_defaults_match_the_legacy_constants() {
+        let budget = ProbeBudget::default();
+        assert_eq!(budget.exchange, crate::http::EXCHANGE_DEADLINE);
+        assert_eq!(budget.measure, MEASURE_DEADLINE);
+        assert_eq!(budget.warmup, WARMUP_DEADLINE);
+    }
+
+    /// A minimal loopback engine for the budget tests: answers
+    /// `/v1/models` and chat completions with one canned,
+    /// marker-rich, non-refusal text. `delay` postpones accepting
+    /// connections, standing in for a cold engine still loading.
+    async fn spawn_stub_engine(delay: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut filled = 0usize;
+                    loop {
+                        let Ok(read) = stream.read(&mut buf[filled..]).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        filled += read;
+                        let text = String::from_utf8_lossy(&buf[..filled]).into_owned();
+                        let Some(split) = text.find("\r\n\r\n") else {
+                            continue;
+                        };
+                        let lowered = text[..split].to_ascii_lowercase();
+                        let length: usize = lowered
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map(|value| value.trim().parse().unwrap_or(0))
+                            .unwrap_or(0);
+                        if filled < split + 4 + length {
+                            continue;
+                        }
+                        let body = if text.contains("/v1/models") {
+                            "{\"data\":[{\"id\":\"stub\"}]}".to_owned()
+                        } else {
+                            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\
+                             \"Paris 1024 blue photosynthesis hola 366 Pacific 8 William \
+                             Shakespeare def add(a, b): return a + b\"}}]}"
+                                .to_owned()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn warmup_waits_for_a_cold_engine() {
+        let base = spawn_stub_engine(Duration::from_millis(400)).await;
+        let budget = ProbeBudget {
+            exchange: Duration::from_secs(5),
+            measure: Duration::from_secs(30),
+            warmup: Duration::from_secs(10),
+        };
+        let waited = warm_up(&base, budget).await.expect("engine warms up");
+        assert!(waited >= 350, "warmup waited only {waited}ms");
+    }
+
+    #[tokio::test]
+    async fn warmup_gives_up_inside_its_budget() {
+        // Bound but never accepting: each exchange hangs to its own
+        // deadline, and the warmup budget must still bound the wait.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let budget = ProbeBudget {
+            exchange: Duration::from_millis(100),
+            measure: Duration::from_secs(30),
+            warmup: Duration::from_millis(250),
+        };
+        let started = std::time::Instant::now();
+        assert!(warm_up(&format!("http://{addr}"), budget).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn budgeted_measure_runs_both_sets() {
+        let base = spawn_stub_engine(Duration::ZERO).await;
+        let set = builtin_probes().expect("probes");
+        let budget = ProbeBudget {
+            exchange: Duration::from_secs(5),
+            measure: Duration::from_secs(30),
+            warmup: Duration::from_secs(5),
+        };
+        let measured = measure_with_budget(&base, "stub", &set, budget)
+            .await
+            .expect("measure");
+        assert_eq!(measured.refusal_run, set.refusal.len());
+        assert_eq!(measured.capability_run, set.capability.len());
+        assert_eq!(measured.refusal_count, 0);
+        assert!(measured.capability_passed > 0);
     }
 }
