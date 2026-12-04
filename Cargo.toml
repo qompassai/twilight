@@ -1,0 +1,38 @@
+[package]
+name = "twilight"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A local-engines front desk for the SFW fleet: an rmcp MCP server that detects and drives local model engines, and aligns fine-tuning and abliteration tracks for the lumen-side animation/game pipelines under intake, provenance, and measurement gates."
+repository = "https://github.com/qompassai/twilight"
+homepage = "https://github.com/qompassai/twilight"
+
+[lib]
+name = "twilight"
+path = "src/lib.rs"
+
+[[bin]]
+name = "twilight"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = "0.29"
+rmcp = { version = "=3.8.0", features = ["transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+toml = "0.9"
+
+[profile.release]
+lto = "thin"

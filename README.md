@@ -22,11 +22,16 @@ documents, and it closes only on verified evidence.
 
 ## Status of the source
 
-The twilight source tree currently lives in the project's local tree
-on the estate workstation (no remote, by design until now). This repo
-is its public home and progress record first; the code mirror lands
-as a separate gated step, and this README will say so plainly until
-it does.
+As of 0.2.0 (2026-12-03) the source lives in this repo: the A1 front
+desk (engine detection by response shape, health, info) plus the two
+SFW pipeline tracks — a gated fine-tune track (frozen hashed dataset
+manifests, trainer adapters, GPU idle discipline, artefact registry)
+and an abliteration track (new artefact out, originals never mutated,
+mandatory before/after measurement) — behind the estate intake gate
+(gguf-radar before first use; the 2026-11 poisoned set hard-excluded).
+Program notes: [docs/program.md](docs/program.md). The progress
+tracker above still reflects the A1-era checklist; bringing
+CHECKLIST.md up to the 0.2.0 surface is a gated follow-on.
 
 ## License
 
