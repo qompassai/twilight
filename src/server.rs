@@ -1061,20 +1061,50 @@ impl ServerHandler for TwilightServer {
     }
 }
 
-/// Serve the MCP server over stdio behind the line guard.
+/// Serve the MCP server over stdio: the line guard owns the
+/// byte shape, the era front door (see `frontdoor`) owns frame
+/// classification, and the rmcp service sits behind an in-process
+/// duplex.
 pub async fn serve_stdio(state: Arc<AppState>) -> TwResult<()> {
     use rmcp::transport::async_rw::AsyncRwTransport;
-    use tokio::io::stdout;
     let server = TwilightServer::new(state);
+    let (client_side, server_side) = tokio::io::duplex(crate::frontdoor::DUPLEX_BUFFER_BYTES);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    let (client_read, client_write) = tokio::io::split(client_side);
+    let stdout: crate::frontdoor::SharedStdout =
+        Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let serve = tokio::spawn(async move {
+        let transport = AsyncRwTransport::new_server(server_read, server_write);
+        match server.serve(transport).await {
+            Ok(running) => running
+                .waiting()
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("serve wait: {err}")),
+            // The client closed before selecting a lifecycle (a
+            // probe, a spawn check): bare EOF is a clean end.
+            Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => Ok(()),
+            Err(err) => Err(format!("serve: {err}")),
+        }
+    });
+    let mut pump = tokio::spawn(crate::frontdoor::pump(client_read, Arc::clone(&stdout)));
     let stdin = crate::guard::LineGuardReader::new(tokio::io::stdin());
-    let transport = AsyncRwTransport::new_server(stdin, stdout());
-    let running = server
-        .serve(transport)
+    let door = crate::frontdoor::run(stdin, client_write, stdout)
         .await
-        .map_err(|err| TwError::exec(format!("serve: {err}")))?;
-    running
-        .waiting()
+        .map_err(|err| format!("front door: {err}"));
+    let served = match serve.await {
+        Ok(result) => result,
+        Err(err) => Err(format!("serve task: {err}")),
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut pump)
         .await
-        .map_err(|err| TwError::exec(format!("serve wait: {err}")))?;
-    Ok(())
+        .is_err()
+    {
+        pump.abort();
+    }
+    match (door, served) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(TwError::exec(err)),
+        (_, Err(err)) => Err(TwError::exec(err)),
+    }
 }
