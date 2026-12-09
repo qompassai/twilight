@@ -148,6 +148,14 @@ pub struct Config {
     /// Seconds a single radar scan may run before it is killed.
     #[serde(default = "default_radar_timeout_secs")]
     pub radar_timeout_secs: u64,
+    /// Path to the estate model-gate program; unset means model-kind
+    /// outputs register UNGATED (leg 1 unmet) rather than scanned —
+    /// the output scan never invents a default gate location.
+    pub model_gate_path: Option<String>,
+    /// Seconds a single model-gate output scan may run before it is
+    /// killed.
+    #[serde(default = "default_model_gate_timeout_secs")]
+    pub model_gate_timeout_secs: u64,
     /// Permit pickle-family artefacts (`.pt`/`.pth`/`.ckpt`) as run
     /// inputs. Default false: pickle is a code-carrying class and stays
     /// refused until the estate model-gate can scan it.
@@ -174,6 +182,10 @@ fn default_radar_timeout_secs() -> u64 {
     900
 }
 
+fn default_model_gate_timeout_secs() -> u64 {
+    900
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -182,6 +194,8 @@ impl Default for Config {
             dataset_roots: Vec::new(),
             radar_path: None,
             radar_timeout_secs: default_radar_timeout_secs(),
+            model_gate_path: None,
+            model_gate_timeout_secs: default_model_gate_timeout_secs(),
             allow_pickle_artefacts: false,
             engines: Vec::new(),
             gpu: GpuConfig::default(),
@@ -240,6 +254,12 @@ impl Config {
             return Err(TwError::new(
                 "TW-CONFIG",
                 "radar_timeout_secs out of range 1..=3600",
+            ));
+        }
+        if self.model_gate_timeout_secs == 0 || self.model_gate_timeout_secs > 3_600 {
+            return Err(TwError::new(
+                "TW-CONFIG",
+                "model_gate_timeout_secs out of range 1..=3600",
             ));
         }
         if self.probes.exchange_deadline_secs == 0 || self.probes.exchange_deadline_secs > 600 {
@@ -309,6 +329,11 @@ impl Config {
         self.radar_path.as_ref().map(|path| expand_home(path))
     }
 
+    /// Resolved estate model-gate path, when configured.
+    pub fn model_gate_path(&self) -> Option<PathBuf> {
+        self.model_gate_path.as_ref().map(|path| expand_home(path))
+    }
+
     /// The probe time budgets this configuration declares.
     pub fn probe_budget(&self) -> crate::probes::ProbeBudget {
         crate::probes::ProbeBudget {
@@ -361,6 +386,24 @@ mod tests {
         assert!(config.dataset_roots.is_empty());
         assert!(!config.allow_pickle_artefacts);
         assert!(config.radar_path.is_none());
+        assert!(config.model_gate_path.is_none());
+        assert_eq!(config.model_gate_timeout_secs, 900);
+    }
+
+    #[test]
+    fn model_gate_timeout_validates_like_radar() {
+        let parsed: Config = toml::from_str("model_gate_timeout_secs = 0\n").expect("toml parses");
+        assert!(parsed.validate().is_err());
+        let parsed: Config =
+            toml::from_str("model_gate_timeout_secs = 3601\n").expect("toml parses");
+        assert!(parsed.validate().is_err());
+        let parsed: Config = toml::from_str(
+            "model_gate_path = \"/opt/model-gate/bin/model_gate.py\"\n\
+             model_gate_timeout_secs = 120\n",
+        )
+        .expect("toml parses");
+        parsed.validate().expect("in range");
+        assert!(parsed.model_gate_path().is_some());
     }
 
     #[test]

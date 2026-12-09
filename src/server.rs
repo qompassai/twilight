@@ -110,6 +110,7 @@ impl TwilightServer {
             "state_dir": self.state.state_dir.display().to_string(),
             "config": {
                 "radar_configured": config.radar_path.is_some(),
+                "model_gate_configured": config.model_gate_path.is_some(),
                 "engines_configured": config.engines.len(),
                 "dataset_roots": config.dataset_roots.len(),
                 "model_dirs": config.model_dirs.len(),
@@ -133,6 +134,9 @@ impl TwilightServer {
                 "gguf": "gguf-radar scan before first use; exit 2 or unreadable blocks",
                 "hard_excluded_patterns": intake::HARD_EXCLUDED_PATTERNS,
                 "pickle": "refused by default; the estate model-gate for this class is still landing",
+            },
+            "registration": {
+                "gate_stack": "leg 1: the produced artefact is scanned before registration (model-gate for safetensors/pickle/onnx, gguf-radar for GGUF; a blocked scan refuses registration; an unconfigured gate registers the artefact UNGATED). leg 2: a declared base_pin_sha256 is compared against the intake-measured digest at registration. leg 3: serving_eligible is computed from the run's gate verdicts — no qualifying battery means UNGATED with the reason recorded, never silently eligible",
             },
             "tool_groups": {
                 "front_desk": ["twilight_info", "engine_detect", "engine_health", "model_census", "track_plan"],
@@ -217,7 +221,8 @@ impl TwilightServer {
                     {"step": "idle-gate", "what": "GPU jobs wait for consecutive idle samples on the configured device with declared VRAM free; the protected device is never targeted"},
                     {"step": "train", "what": "the named adapter runs (torch_script job spec + receipt, or ai_toolkit generated config + output_path postcondition)"},
                     {"step": "gates", "what": "declared gates run as first-class steps; a FAIL blocks registration"},
-                    {"step": "register", "what": "the artefact lands in the registry with base hash, dataset manifest hash, recipe, and gate verdicts"},
+                    {"step": "output-scan", "what": "the produced artefact passes the leg-1 output scan (estate model-gate, or gguf-radar for GGUF) before registration; a blocked scan blocks the job, an unconfigured gate registers the artefact UNGATED"},
+                    {"step": "register", "what": "a declared base pin is compared at the boundary (leg 2), then the artefact lands in the registry with base hash, dataset manifest hash, recipe, gate verdicts, the scan record, and computed serving eligibility (leg 3)"},
                 ],
                 "adapters": {
                     "torch_script_configured": config.adapters.torch_script_command.is_some(),
@@ -243,7 +248,7 @@ impl TwilightServer {
                     {"step": "measure-before", "what": "when a probe engine and both model names are declared, the built-in SFW probe sets measure the base model (refusals over ordinary estate work + capability retention), and a baseline-refusal census (probe-set calibration) is recorded in the preamble — a set the base model refuses nothing on is at its floor and is named as such"},
                     {"step": "surgery", "what": "W loses its component along the unit refusal direction on every matrix that touches it — or only on matrices named by surgery_targets, which structurally excludes the unnamed (vision merger, embeddings); the original is never mutated"},
                     {"step": "measure-after", "what": "weight-space alignment per tensor always; behavioural probes again when declared"},
-                    {"step": "register", "what": "the new artefact registers with base hash, direction provenance, alpha, the calibration census, and the gate verdicts (weight-space, behavioural harm, efficacy floor)"},
+                    {"step": "register", "what": "the output passes the leg-1 scan and a declared base pin is compared (leg 2); a blocked scan refuses registration. The new artefact then registers with base hash, direction provenance, alpha, the calibration census, the gate verdicts (weight-space, behavioural harm, efficacy floor), and computed serving eligibility (leg 3) — a FAIL verdict registers UNGATED with the reason recorded, not as a prose warning alone"},
                 ],
                 "reporting_rule": "a run whose capability cost exceeds its refusal gain carries a FAIL behavioural verdict and a warning in the response — reported, never shipped silently. Separately, the efficacy floor: a full-dose run with zero refusal gain FAILs the efficacy gate and is flagged no_measurable_effect — a behavioural no-op cannot record a clean PASS",
                 "probe_sets": {
@@ -297,6 +302,7 @@ impl TwilightServer {
             manifest_hash: manifest_hash.clone(),
             base_path: base_path.clone(),
             base_sha256: String::new(),
+            base_pin_sha256: opt_str(args, "base_pin_sha256")?,
             adapter,
             recipe,
             gates: opt_string_list(args, "gates")?.unwrap_or_default(),
@@ -349,6 +355,7 @@ impl TwilightServer {
         }
         let output_name = req_str(args, "output_name")?;
         store::validate_id(&output_name)?;
+        let base_pin_sha256 = opt_str(args, "base_pin_sha256")?;
         let surgery_targets = opt_string_list(args, "surgery_targets")?;
         let probe_cfg = match (
             opt_str(args, "probe_engine")?,
@@ -459,6 +466,22 @@ impl TwilightServer {
             ));
         }
 
+        // The adapter gate stack at this track's registration
+        // boundary: leg 2 (a declared base pin must equal the digest
+        // intake measured) and leg 1 (the produced artefact is
+        // scanned; a blocked scan refuses registration, the output
+        // kept for inspection). Eligibility is computed with the
+        // gates below (leg 3).
+        registry::check_base_pin(base_pin_sha256.as_deref(), &source_sha)?;
+        let scan = intake::scan_output(config, &out_path).await;
+        if scan.state == "blocked" {
+            return Err(TwError::exec(format!(
+                "output_scan blocked the artefact (gate {}): {}; output kept for \
+                 inspection, not registered",
+                scan.gate, scan.detail
+            )));
+        }
+
         let mut after_measurement = None;
         if let Some((engine_name, _, model_after)) = &probe_cfg {
             let engine = find_engine(config, engine_name)?;
@@ -560,6 +583,7 @@ impl TwilightServer {
             None => Value::Null,
         };
 
+        let (serving_eligible, ungated_reason) = registry::serving_eligibility(&gates, &scan);
         let out_sha = intake::sha256_file(&out_path)?;
         let record = ArtefactRecord {
             format: "twilight-artefact/1".to_owned(),
@@ -586,6 +610,9 @@ impl TwilightServer {
             }),
             gates: gates.clone(),
             job_id: None,
+            serving_eligible,
+            ungated_reason,
+            output_scan: Some(scan),
         };
         registry::register(state_dir, &record)?;
         let mut response = json!({
@@ -667,6 +694,8 @@ impl TwilightServer {
                     "created_utc": record.created_utc,
                     "operation": record.operation,
                     "gate_verdicts": record.gates.iter().map(|g| json!({"name": g.name, "verdict": g.verdict})).collect::<Vec<_>>(),
+                    "serving_eligible": record.serving_eligible,
+                    "ungated_reason": record.ungated_reason_display(),
                 }));
             }
         }
@@ -881,10 +910,11 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "finetune_run",
             "Run fine-tune job",
-            "Queue a gated fine-tune job: the dataset manifest is re-verified live, the base artefact passes intake, then a detached runner waits for the GPU idle gate, runs the named adapter, runs declared gates, and registers the artefact with its provenance chain. Returns the job id immediately.",
+            "Queue a gated fine-tune job: the dataset manifest is re-verified live, the base artefact passes intake, then a detached runner waits for the GPU idle gate, runs the named adapter, runs declared gates, scans the produced artefact, and registers it behind the adapter gate stack with computed serving eligibility (a zero-gate job registers UNGATED, never eligible). Returns the job id immediately.",
             json!({
                 "manifest_hash": {"type": "string", "description": "Dataset manifest hash from dataset_manifest_create."},
                 "base_path": {"type": "string", "description": "Base artefact to fine-tune."},
+                "base_pin_sha256": {"type": "string", "description": "Base digest pin (gate-stack leg 2): when declared, registration refuses unless it equals the base digest measured at intake."},
                 "adapter": {"type": "string", "enum": ["torch_script", "ai_toolkit"], "description": "Trainer adapter."},
                 "recipe": {"type": "object", "description": "Recipe object (hyper-parameters); echoed into the artefact record. The ai_toolkit adapter requires output_path inside it."},
                 "gates": {"type": "array", "items": {"type": "string"}, "description": "Declared gates: g-ident, media-qa."},
@@ -900,9 +930,10 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "abliteration_run",
             "Run abliteration",
-            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix — or only from matrices named by surgery_targets, which structurally excludes everything unnamed (vision merger, embeddings). The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain is registered with a FAIL verdict and a warning; a full-dose run with zero refusal gain FAILs the efficacy floor and is flagged no_measurable_effect. The before-measurement carries a baseline-refusal census (probe-set calibration) in the response and the recipe.",
+            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix — or only from matrices named by surgery_targets, which structurally excludes everything unnamed (vision merger, embeddings). The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain registers UNGATED (serving_eligible: false, the reason recorded in the registry) with a FAIL verdict and a warning; a full-dose run with zero refusal gain FAILs the efficacy floor and is flagged no_measurable_effect. The output is scanned before registration (gate-stack leg 1); a blocked scan refuses registration. The before-measurement carries a baseline-refusal census (probe-set calibration) in the response and the recipe.",
             json!({
                 "source_path": {"type": "string", "description": "Safetensors artefact to operate on."},
+                "base_pin_sha256": {"type": "string", "description": "Base digest pin (gate-stack leg 2): when declared, registration refuses unless it equals the source digest measured at intake."},
                 "direction_path": {"type": "string", "description": "Safetensors artefact holding the refusal direction tensor."},
                 "direction_tensor": {"type": "string", "description": "Direction tensor name (default direction)."},
                 "direction_source": {"type": "string", "description": "How the direction was derived (provenance, recorded verbatim)."},
@@ -967,7 +998,12 @@ impl ServerHandler for TwilightServer {
                  server/discover, then use the front-desk tools to census engines \
                  and artefacts, the track tools to freeze datasets and run gated \
                  fine-tune and abliteration jobs, and the record tools to inspect \
-                 and verify what the tracks produced.",
+                 and verify what the tracks produced. Registration sits behind \
+                 the adapter gate stack: every produced artefact is scanned \
+                 before it registers (leg 1), a declared base pin is compared \
+                 at registration (leg 2), and serving eligibility is computed \
+                 from the run's gate verdicts (leg 3) — an artefact without a \
+                 qualifying battery registers UNGATED, never eligible.",
             )
     }
 

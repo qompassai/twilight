@@ -15,6 +15,11 @@
 //!   Twilight owns the gates and the record; the adapter owns the math.
 //! - Declared gates run as first-class steps after training. A FAIL
 //!   blocks registration; every verdict lands in the run record.
+//! - Registration sits behind the adapter gate stack: a declared
+//!   base pin is compared at the boundary (leg 2), the produced
+//!   artefact is scanned before it registers (leg 1), and serving
+//!   eligibility is computed from the verdicts (leg 3) — a zero-gate
+//!   job registers UNGATED, never silently eligible.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +54,11 @@ pub struct FinetuneSpec {
     pub base_path: String,
     /// Base artefact sha256, from intake at submission time.
     pub base_sha256: String,
+    /// Base digest pin declared by the submitter (leg 2): when set,
+    /// registration refuses unless it equals `base_sha256`, the
+    /// digest intake measured at submission.
+    #[serde(default)]
+    pub base_pin_sha256: Option<String>,
     /// `torch_script` or `ai_toolkit`.
     pub adapter: String,
     /// The recipe (hyper-parameters), echoed into the artefact record.
@@ -322,6 +332,7 @@ async fn run_adapter(
         "adapter": job.spec.adapter,
         "base_path": job.spec.base_path,
         "base_sha256": job.spec.base_sha256,
+        "base_pin_sha256": job.spec.base_pin_sha256,
         "dataset_root": manifest_root.display().to_string(),
         "dataset_manifest": job.spec.manifest_hash,
         "device": job.spec.device,
@@ -667,6 +678,37 @@ async fn run_job_inner(
         return Ok(());
     }
 
+    // Leg 2 at the registration boundary: a declared base pin must
+    // equal the digest intake measured at submission, or nothing
+    // registers.
+    if let Err(err) =
+        crate::registry::check_base_pin(job.spec.base_pin_sha256.as_deref(), &job.spec.base_sha256)
+    {
+        job.state = "blocked".to_owned();
+        job.error = Some(truncate(&err.message, 500));
+        save_job(state_dir, job)?;
+        return Ok(());
+    }
+
+    // Leg 1: the produced artefact itself passes the output scan
+    // before anything registers it. A blocked scan blocks the job,
+    // exactly as a FAIL gate verdict does.
+    let scan = crate::intake::scan_output(config, &artefact_path).await;
+    if scan.state == "blocked" {
+        job.state = "blocked".to_owned();
+        job.error = Some(truncate(
+            &format!(
+                "output_scan blocked the artefact (gate {}): {}",
+                scan.gate, scan.detail
+            ),
+            500,
+        ));
+        save_job(state_dir, job)?;
+        return Ok(());
+    }
+    let (serving_eligible, ungated_reason) =
+        crate::registry::serving_eligibility(&job.gates, &scan);
+
     let sha = sha256_file(&artefact_path)?;
     let record = ArtefactRecord {
         format: "twilight-artefact/1".to_owned(),
@@ -684,6 +726,9 @@ async fn run_job_inner(
         recipe: job.spec.recipe.clone(),
         gates: job.gates.clone(),
         job_id: Some(job.job_id.clone()),
+        serving_eligible,
+        ungated_reason,
+        output_scan: Some(scan),
     };
     crate::registry::register(state_dir, &record)?;
     job.artefact_id = Some(sha);

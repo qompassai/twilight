@@ -1,6 +1,6 @@
 [package]
 name = "twilight"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "A local-engines front desk for the SFW fleet: an rmcp MCP server that detects and drives local model engines, and aligns fine-tuning and abliteration tracks for the lumen-side animation/game pipelines under intake, provenance, and measurement gates."
@@ -33,6 +33,13 @@ tokio = { version = "1", features = [
     "time",
 ] }
 toml = "0.9"
+
+[dev-dependencies]
+# The gate-stack conformance battery (dev-only; zero runtime
+# dependencies). Its home of record is
+# ~/workspace/gate-stack-conformance-20261208/battery/ on hatch,
+# copied to the primo seat for this build.
+gate_stack_conformance = { path = "../../gate-stack-conformance-20261208/battery" }
 
 [profile.release]
 lto = "thin"
