@@ -17,6 +17,12 @@
 //!   service has served a request). Any other `ping` forwards
 //!   untouched, so the SDK's era refusals (`-32022` legacy,
 //!   `-32602` missing/malformed) are preserved exactly.
+//! - `resources/read` is shape-checked here (the gunsmith pilot's
+//!   guard pattern): a read whose params carry no non-empty string
+//!   `uri` is answered with `-32602` "resources/read requires a
+//!   uri" instead of dying inside the SDK's typed parser, which
+//!   reports it as `-32601`. Well-formed reads forward untouched;
+//!   unknown URIs remain the service's own `-32602` refusal.
 //! - Malformed lines are forwarded; the service's own parser is
 //!   the authority on protocol errors (the guard does not invent
 //!   a second error dialect). In the stdio serve path the line
@@ -38,6 +44,9 @@ use tokio::sync::Mutex;
 
 /// The MCP unsupported-protocol-version error code.
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
+/// The JSON-RPC invalid-params error code.
+const INVALID_PARAMS: i64 = -32602;
 
 /// The one era this server speaks.
 pub const SUPPORTED_ERA: &str = "2026-07-28";
@@ -63,6 +72,9 @@ enum Classified {
     /// A modern-era `ping` request: answer it here with an empty
     /// result, carrying this id. The SDK never sees it.
     AnswerPing(Value),
+    /// A `resources/read` request whose params carry no usable
+    /// `uri`: refuse it here with `-32602`, carrying this id.
+    RefuseRead(Value),
 }
 
 fn classify(line: &[u8]) -> Classified {
@@ -75,6 +87,15 @@ fn classify(line: &[u8]) -> Classified {
                 Classified::AnswerPing(id.clone())
             }
             _ => Classified::Forward,
+        };
+    }
+    if value.get("method").and_then(Value::as_str) == Some("resources/read") {
+        if read_has_uri(&value) {
+            return Classified::Forward;
+        }
+        return match value.get("id") {
+            Some(id) if !id.is_null() => Classified::RefuseRead(id.clone()),
+            _ => Classified::Drop,
         };
     }
     if value.get("method").and_then(Value::as_str) != Some("initialize") {
@@ -108,6 +129,29 @@ fn ping_is_modern(value: &Value) -> bool {
         .get("io.modelcontextprotocol/clientCapabilities")
         .is_some_and(Value::is_object);
     version_ok && caps_ok
+}
+
+/// Whether a `resources/read` frame's params carry a non-empty
+/// string `uri` (the gunsmith pilot's `validate_read` shape).
+fn read_has_uri(value: &Value) -> bool {
+    value
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("uri"))
+        .and_then(Value::as_str)
+        .is_some_and(|uri| !uri.is_empty())
+}
+
+fn read_refusal_frame(id: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": INVALID_PARAMS,
+            "message": "resources/read requires a uri",
+        },
+    })
+    .to_string()
 }
 
 fn refusal_frame(id: &Value) -> String {
@@ -163,6 +207,13 @@ pub async fn run<R: AsyncRead + Unpin>(
             }
             Classified::RefuseInitialize(id) => {
                 let frame = refusal_frame(&id);
+                let mut out = stdout.lock().await;
+                out.write_all(frame.as_bytes()).await?;
+                out.write_all(b"\n").await?;
+                out.flush().await?;
+            }
+            Classified::RefuseRead(id) => {
+                let frame = read_refusal_frame(&id);
                 let mut out = stdout.lock().await;
                 out.write_all(frame.as_bytes()).await?;
                 out.write_all(b"\n").await?;
@@ -285,5 +336,38 @@ mod tests {
                 "expected forward for {frame}"
             );
         }
+    }
+
+    #[test]
+    fn uri_less_read_is_refused_at_the_guard() {
+        for frame in [
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":3}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"\"}}",
+        ] {
+            match classify_str(frame) {
+                Classified::RefuseRead(id) => assert_eq!(id, json!(2)),
+                _ => panic!("expected RefuseRead for {frame}"),
+            }
+        }
+        let refusal = read_refusal_frame(&json!(2));
+        let parsed: Value = serde_json::from_str(&refusal).expect("refusal is JSON");
+        assert_eq!(parsed["error"]["code"], INVALID_PARAMS);
+        assert_eq!(parsed["error"]["message"], "resources/read requires a uri");
+    }
+
+    #[test]
+    fn well_formed_read_forwards_and_notification_shaped_bad_read_drops() {
+        assert!(matches!(
+            classify_str(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://twilight/engine-model-board\"}}"
+            ),
+            Classified::Forward
+        ));
+        assert!(matches!(
+            classify_str("{\"jsonrpc\":\"2.0\",\"method\":\"resources/read\",\"params\":{}}"),
+            Classified::Drop
+        ));
     }
 }

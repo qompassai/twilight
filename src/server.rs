@@ -33,14 +33,17 @@ use rmcp::ServiceExt;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
-    ErrorCode, ErrorData, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    ErrorCode, ErrorData, ExtensionCapabilities, Implementation, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::abliterate;
+use crate::app;
 use crate::census;
 use crate::errors::{TwError, TwResult};
 use crate::intake::{self, ArtefactKind};
@@ -98,6 +101,55 @@ impl TwilightServer {
             "artefact_verify" => self.tool_artefact_verify(args),
             other => Err(TwError::param(format!("unknown tool {other}"))),
         }
+    }
+
+    /// Gather the Apps board snapshot at read time from the
+    /// backing tools themselves, so the board can never drift
+    /// from what the tools answer. Each section that faults is
+    /// carried as an `error` field, never a partial page.
+    /// Bound: health is probed once per configured engine and
+    /// full job records are fetched for at most ten jobs.
+    async fn board_payload(&self) -> Value {
+        let empty = Map::new();
+        let section = |result: TwResult<Value>| match result {
+            Ok(value) => value,
+            Err(err) => json!({"error": err.message}),
+        };
+        let engines = section(self.dispatch("engine_detect", &empty).await);
+        let mut health = Map::new();
+        for engine in &self.state.config.engines {
+            let mut args = Map::new();
+            args.insert("name".to_string(), Value::String(engine.name.clone()));
+            health.insert(
+                engine.name.clone(),
+                section(self.dispatch("engine_health", &args).await),
+            );
+        }
+        let models = section(self.dispatch("model_census", &empty).await);
+        let artefacts = section(self.dispatch("artefact_list", &empty).await);
+        let jobs = section(self.dispatch("job_list", &empty).await);
+        let mut job_details = Map::new();
+        if let Some(list) = jobs.get("jobs").and_then(Value::as_array) {
+            for job in list.iter().take(10) {
+                if let Some(id) = job.get("job_id").and_then(Value::as_str) {
+                    let mut args = Map::new();
+                    args.insert("job_id".to_string(), Value::String(id.to_string()));
+                    job_details.insert(
+                        id.to_string(),
+                        section(self.dispatch("job_status", &args).await),
+                    );
+                }
+            }
+        }
+        json!({
+            "engine_detect": engines,
+            "engine_health": Value::Object(health),
+            "model_census": models,
+            "artefact_list": artefacts,
+            "job_list": jobs,
+            "job_status": Value::Object(job_details),
+            "generated_by": "twilight engine-model-board (MCP Apps)",
+        })
     }
 
     fn tool_info(&self) -> TwResult<Value> {
@@ -986,11 +1038,26 @@ pub fn tools() -> Vec<Tool> {
             READ_HINTS,
         ),
     ]
+    .into_iter()
+    .map(|mut built| {
+        if built.name == "engine_detect" {
+            built.meta = Some(app::tool_ui_meta());
+        }
+        built
+    })
+    .collect()
 }
 
 impl ServerHandler for TwilightServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
+        capabilities.extensions = Some(extensions);
+        ServerConfig::new(capabilities)
             .with_protocol_version(PROTOCOL)
             .with_server_info(Implementation::new("twilight", env!("CARGO_PKG_VERSION")))
             .with_instructions(
@@ -1033,6 +1100,41 @@ impl ServerHandler for TwilightServer {
     ) -> Result<ListToolsResult, McpError> {
         self.era_gate()?;
         Ok(ListToolsResult::with_all_items(tools()))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        self.era_gate()?;
+        Ok(ListResourcesResult::with_all_items(vec![
+            app::board_resource(),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.era_gate()?;
+        if request.uri != app::BOARD_URI {
+            return Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown resource: {}", request.uri),
+                Some(json!({ "uri": request.uri })),
+            ));
+        }
+        let payload = self.board_payload().await;
+        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+            vec![ResourceContents::TextResourceContents {
+                uri: app::BOARD_URI.to_string(),
+                mime_type: Some(app::APP_MIME_TYPE.to_string()),
+                text: app::render_board(&payload),
+                meta: Some(app::resource_ui_meta()),
+            }],
+        )))
     }
 
     async fn call_tool(
