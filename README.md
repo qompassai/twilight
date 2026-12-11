@@ -1,5 +1,8 @@
 # twilight
 
+<a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
+<a href="https://registry.modelcontextprotocol.io/v0/servers/ai.qompass%2Ftwilight/versions"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fregistry.modelcontextprotocol.io%2Fv0%2Fservers%2Fai.qompass%252Ftwilight%2Fversions&query=%24.servers%5B0%5D.server.version&label=MCP%20Registry" alt="MCP Registry"></a>
+
 A local-engines front desk: a Rust MCP server that detects, catalogs,
 and drives the local model engines on a machine — built stage by stage
 toward full studio parity (the Slice C program). Stage A1 (core server
