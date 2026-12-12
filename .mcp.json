@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "twilight": {
+      "command": "/opt/twilight/bin/twilight",
+      "args": []
+    }
+  }
+}
