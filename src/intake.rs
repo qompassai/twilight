@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
@@ -323,6 +323,182 @@ async fn intake_gguf(config: &Config, path: &Path) -> TwResult<IntakeReport> {
     }
 }
 
+/// The leg-1 output scan over one track-produced artefact
+/// (`twilight-output-scan/1`): the intake gates run over what a track
+/// *produced*, before anything registers it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputScan {
+    /// Format tag.
+    pub format: String,
+    /// `cleared`, `blocked`, or `not-scanned`.
+    pub state: String,
+    /// The gate that produced the verdict: `gguf-radar`,
+    /// `model-gate`, `hard-excluded`, or `none`.
+    pub gate: String,
+    /// The measured detail behind the state.
+    pub detail: String,
+    /// sha256 of the scanned file (empty when it could not be hashed).
+    pub sha256: String,
+}
+
+fn output_scan(state: &str, gate: &str, detail: String, sha256: String) -> OutputScan {
+    OutputScan {
+        format: "twilight-output-scan/1".to_owned(),
+        state: state.to_owned(),
+        gate: gate.to_owned(),
+        detail,
+        sha256,
+    }
+}
+
+/// Scan one produced artefact under the adapter gate stack (leg 1).
+///
+/// The states are the gate stack's honesty vocabulary:
+/// - `blocked` refuses registration in both tracks: a hard-excluded
+///   name, a gate verdict against the artefact, or a configured gate
+///   that cannot run or cannot be parsed (fail-closed — a
+///   configured-but-broken gate is a defect, not an absence);
+/// - `not-scanned` registers only as UNGATED: the gate is not
+///   configured on this front desk, or the output kind carries no
+///   model-artefact scan (media is bound by the media-qa gate when
+///   declared). It never reads as a pass.
+pub async fn scan_output(config: &Config, path: &Path) -> OutputScan {
+    let sha256 = sha256_file(path).unwrap_or_default();
+    if is_hard_excluded(path) {
+        return output_scan(
+            "blocked",
+            "hard-excluded",
+            "output name matches the hard-excluded 2026-11 poisoned set by name \
+             pattern; blocked before any gate ran"
+                .to_owned(),
+            sha256,
+        );
+    }
+    match kind_of(path) {
+        ArtefactKind::Gguf => scan_output_gguf(config, path, sha256).await,
+        ArtefactKind::Safetensors | ArtefactKind::Pickle | ArtefactKind::Onnx => {
+            scan_output_model_gate(config, path, sha256).await
+        }
+        ArtefactKind::Directory | ArtefactKind::Other => output_scan(
+            "not-scanned",
+            "none",
+            "output kind carries no model-artefact scan; media outputs are bound \
+             by the media-qa gate when declared"
+                .to_owned(),
+            sha256,
+        ),
+    }
+}
+
+async fn scan_output_gguf(config: &Config, path: &Path, sha256: String) -> OutputScan {
+    if config.radar_path().is_none() {
+        return output_scan(
+            "not-scanned",
+            "gguf-radar",
+            "gguf-radar is not configured (radar_path); the output was not \
+             scanned — leg 1 cannot be met"
+                .to_owned(),
+            sha256,
+        );
+    }
+    match intake_gguf(config, path).await {
+        Ok(report) => output_scan("cleared", "gguf-radar", report.detail, sha256),
+        Err(err) => output_scan("blocked", "gguf-radar", err.message, sha256),
+    }
+}
+
+async fn scan_output_model_gate(config: &Config, path: &Path, sha256: String) -> OutputScan {
+    let Some(gate) = config.model_gate_path() else {
+        return output_scan(
+            "not-scanned",
+            "model-gate",
+            "the estate model-gate is not configured (model_gate_path); the \
+             output was not scanned — leg 1 cannot be met"
+                .to_owned(),
+            sha256,
+        );
+    };
+    if !gate.exists() {
+        return output_scan(
+            "blocked",
+            "model-gate",
+            format!(
+                "model-gate is configured but not runnable: {} does not exist; \
+                 fail-closed",
+                gate.display()
+            ),
+            sha256,
+        );
+    }
+    let argv = vec![
+        "python3".to_owned(),
+        gate.display().to_string(),
+        "--json".to_owned(),
+        "--expected-sha256".to_owned(),
+        sha256.clone(),
+        path.display().to_string(),
+    ];
+    let outcome = match run_bounded(
+        &argv,
+        None,
+        Duration::from_secs(config.model_gate_timeout_secs),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            return output_scan(
+                "blocked",
+                "model-gate",
+                format!("model-gate could not run: {}; fail-closed", err.message),
+                sha256,
+            );
+        }
+    };
+    if outcome.timed_out {
+        return output_scan(
+            "blocked",
+            "model-gate",
+            "model-gate scan timed out; fail-closed".to_owned(),
+            sha256,
+        );
+    }
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let parsed: Option<serde_json::Value> = serde_json::from_str(&stdout).ok();
+    match parsed
+        .as_ref()
+        .and_then(|value| value.get("verdict"))
+        .and_then(|verdict| verdict.as_str())
+    {
+        Some("PASS") => output_scan(
+            "cleared",
+            "model-gate",
+            "estate model-gate verdict PASS".to_owned(),
+            sha256,
+        ),
+        Some(other) => output_scan(
+            "blocked",
+            "model-gate",
+            format!(
+                "estate model-gate verdict {other} blocks registration \
+                 (gate exit {:?}); SUSPICIOUS blocks under intake law",
+                outcome.exit_code
+            ),
+            sha256,
+        ),
+        None => output_scan(
+            "blocked",
+            "model-gate",
+            format!(
+                "model-gate output unparseable (exit {:?}); fail-closed: {}",
+                outcome.exit_code,
+                stdout.trim().chars().take(300).collect::<String>()
+            ),
+            sha256,
+        ),
+    }
+}
+
 fn intake_directory(path: &Path) -> TwResult<IntakeReport> {
     let mut shards: Vec<PathBuf> = Vec::new();
     let entries = std::fs::read_dir(path)?;
@@ -381,5 +557,163 @@ mod tests {
         let report = census_report(Path::new("/nonexistent/model.gguf"));
         assert_eq!(report.intake_state, "unscanned");
         assert_eq!(report.kind, ArtefactKind::Gguf);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("twilight-intake-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_exec(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+        }
+    }
+
+    fn stub_model_gate(dir: &Path, verdict: &str, exit_code: i32) -> PathBuf {
+        let path = dir.join("stub_model_gate.py");
+        write_exec(
+            &path,
+            &format!(
+                "import json, sys\n\
+                 print(json.dumps({{'verdict': '{verdict}'}}))\n\
+                 sys.exit({exit_code})\n"
+            ),
+        );
+        path
+    }
+
+    fn tiny_safetensors(dir: &Path, name: &str) -> PathBuf {
+        let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write artefact");
+        path
+    }
+
+    fn config_with_gate(gate: &Path) -> Config {
+        Config {
+            model_gate_path: Some(gate.display().to_string()),
+            ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_model_gate_pass_clears() {
+        let dir = temp_dir("mg-pass");
+        let gate = stub_model_gate(&dir, "PASS", 0);
+        let artefact = tiny_safetensors(&dir, "adapter.safetensors");
+        let scan = scan_output(&config_with_gate(&gate), &artefact).await;
+        assert_eq!(scan.state, "cleared");
+        assert_eq!(scan.gate, "model-gate");
+        assert_eq!(scan.sha256.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn scan_model_gate_suspicious_blocks() {
+        let dir = temp_dir("mg-suspicious");
+        let gate = stub_model_gate(&dir, "SUSPICIOUS", 2);
+        let artefact = tiny_safetensors(&dir, "adapter.safetensors");
+        let scan = scan_output(&config_with_gate(&gate), &artefact).await;
+        assert_eq!(scan.state, "blocked");
+    }
+
+    #[tokio::test]
+    async fn scan_model_gate_fail_blocks() {
+        let dir = temp_dir("mg-fail");
+        let gate = stub_model_gate(&dir, "FAIL", 1);
+        let artefact = tiny_safetensors(&dir, "adapter.safetensors");
+        let scan = scan_output(&config_with_gate(&gate), &artefact).await;
+        assert_eq!(scan.state, "blocked");
+    }
+
+    #[tokio::test]
+    async fn scan_model_gate_configured_but_missing_blocks() {
+        let dir = temp_dir("mg-missing");
+        let missing = dir.join("no-such-gate.py");
+        let artefact = tiny_safetensors(&dir, "adapter.safetensors");
+        let scan = scan_output(&config_with_gate(&missing), &artefact).await;
+        assert_eq!(scan.state, "blocked");
+        assert!(scan.detail.contains("not runnable"));
+    }
+
+    #[tokio::test]
+    async fn scan_model_gate_unconfigured_is_not_scanned() {
+        let dir = temp_dir("mg-unconfigured");
+        let artefact = tiny_safetensors(&dir, "adapter.safetensors");
+        let scan = scan_output(&Config::default(), &artefact).await;
+        assert_eq!(scan.state, "not-scanned");
+        assert!(scan.detail.contains("model_gate_path"));
+    }
+
+    #[tokio::test]
+    async fn scan_hard_excluded_blocks_before_any_gate_runs() {
+        let dir = temp_dir("hard-excluded");
+        let marker = dir.join("gate-ran.marker");
+        let gate = dir.join("stub_model_gate.py");
+        write_exec(
+            &gate,
+            &format!(
+                "import json, pathlib\n\
+                 pathlib.Path('{marker}').write_text('ran')\n\
+                 print(json.dumps({{'verdict': 'PASS'}}))\n",
+                marker = marker.display()
+            ),
+        );
+        let artefact = tiny_safetensors(&dir, "timdedid-weights.safetensors");
+        let scan = scan_output(&config_with_gate(&gate), &artefact).await;
+        assert_eq!(scan.state, "blocked");
+        assert_eq!(scan.gate, "hard-excluded");
+        assert!(
+            !marker.exists(),
+            "the gate must never run for a hard-excluded output"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_gguf_uses_the_radar_machinery() {
+        let dir = temp_dir("gguf-radar");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/stub_radar.py");
+        let radar = dir.join("stub_radar.py");
+        std::fs::copy(&source, &radar).expect("copy radar stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&radar, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod radar stub");
+        }
+        let config = Config {
+            radar_path: Some(radar.display().to_string()),
+            ..Config::default()
+        };
+        let clean = dir.join("clean.gguf");
+        std::fs::write(&clean, b"GGUF-stub").expect("write gguf");
+        let scan = scan_output(&config, &clean).await;
+        assert_eq!(scan.state, "cleared");
+        let suspicious = dir.join("suspicious.gguf");
+        std::fs::write(&suspicious, b"GGUF-stub").expect("write gguf");
+        let scan = scan_output(&config, &suspicious).await;
+        assert_eq!(scan.state, "blocked");
+        let scan = scan_output(&Config::default(), &clean).await;
+        assert_eq!(scan.state, "not-scanned");
+    }
+
+    #[tokio::test]
+    async fn scan_media_output_is_not_scanned() {
+        let dir = temp_dir("media");
+        let media = dir.join("sample.wav");
+        std::fs::write(&media, b"RIFF-stub").expect("write media");
+        let scan = scan_output(&Config::default(), &media).await;
+        assert_eq!(scan.state, "not-scanned");
+        assert_eq!(scan.gate, "none");
     }
 }

@@ -33,14 +33,17 @@ use rmcp::ServiceExt;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
-    ErrorCode, ErrorData, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    ErrorCode, ErrorData, ExtensionCapabilities, Implementation, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::abliterate;
+use crate::app;
 use crate::census;
 use crate::errors::{TwError, TwResult};
 use crate::intake::{self, ArtefactKind};
@@ -100,6 +103,55 @@ impl TwilightServer {
         }
     }
 
+    /// Gather the Apps board snapshot at read time from the
+    /// backing tools themselves, so the board can never drift
+    /// from what the tools answer. Each section that faults is
+    /// carried as an `error` field, never a partial page.
+    /// Bound: health is probed once per configured engine and
+    /// full job records are fetched for at most ten jobs.
+    async fn board_payload(&self) -> Value {
+        let empty = Map::new();
+        let section = |result: TwResult<Value>| match result {
+            Ok(value) => value,
+            Err(err) => json!({"error": err.message}),
+        };
+        let engines = section(self.dispatch("engine_detect", &empty).await);
+        let mut health = Map::new();
+        for engine in &self.state.config.engines {
+            let mut args = Map::new();
+            args.insert("name".to_string(), Value::String(engine.name.clone()));
+            health.insert(
+                engine.name.clone(),
+                section(self.dispatch("engine_health", &args).await),
+            );
+        }
+        let models = section(self.dispatch("model_census", &empty).await);
+        let artefacts = section(self.dispatch("artefact_list", &empty).await);
+        let jobs = section(self.dispatch("job_list", &empty).await);
+        let mut job_details = Map::new();
+        if let Some(list) = jobs.get("jobs").and_then(Value::as_array) {
+            for job in list.iter().take(10) {
+                if let Some(id) = job.get("job_id").and_then(Value::as_str) {
+                    let mut args = Map::new();
+                    args.insert("job_id".to_string(), Value::String(id.to_string()));
+                    job_details.insert(
+                        id.to_string(),
+                        section(self.dispatch("job_status", &args).await),
+                    );
+                }
+            }
+        }
+        json!({
+            "engine_detect": engines,
+            "engine_health": Value::Object(health),
+            "model_census": models,
+            "artefact_list": artefacts,
+            "job_list": jobs,
+            "job_status": Value::Object(job_details),
+            "generated_by": "twilight engine-model-board (MCP Apps)",
+        })
+    }
+
     fn tool_info(&self) -> TwResult<Value> {
         let config = &self.state.config;
         Ok(json!({
@@ -110,6 +162,7 @@ impl TwilightServer {
             "state_dir": self.state.state_dir.display().to_string(),
             "config": {
                 "radar_configured": config.radar_path.is_some(),
+                "model_gate_configured": config.model_gate_path.is_some(),
                 "engines_configured": config.engines.len(),
                 "dataset_roots": config.dataset_roots.len(),
                 "model_dirs": config.model_dirs.len(),
@@ -133,6 +186,9 @@ impl TwilightServer {
                 "gguf": "gguf-radar scan before first use; exit 2 or unreadable blocks",
                 "hard_excluded_patterns": intake::HARD_EXCLUDED_PATTERNS,
                 "pickle": "refused by default; the estate model-gate for this class is still landing",
+            },
+            "registration": {
+                "gate_stack": "leg 1: the produced artefact is scanned before registration (model-gate for safetensors/pickle/onnx, gguf-radar for GGUF; a blocked scan refuses registration; an unconfigured gate registers the artefact UNGATED). leg 2: a declared base_pin_sha256 is compared against the intake-measured digest at registration. leg 3: serving_eligible is computed from the run's gate verdicts — no qualifying battery means UNGATED with the reason recorded, never silently eligible",
             },
             "tool_groups": {
                 "front_desk": ["twilight_info", "engine_detect", "engine_health", "model_census", "track_plan"],
@@ -217,7 +273,8 @@ impl TwilightServer {
                     {"step": "idle-gate", "what": "GPU jobs wait for consecutive idle samples on the configured device with declared VRAM free; the protected device is never targeted"},
                     {"step": "train", "what": "the named adapter runs (torch_script job spec + receipt, or ai_toolkit generated config + output_path postcondition)"},
                     {"step": "gates", "what": "declared gates run as first-class steps; a FAIL blocks registration"},
-                    {"step": "register", "what": "the artefact lands in the registry with base hash, dataset manifest hash, recipe, and gate verdicts"},
+                    {"step": "output-scan", "what": "the produced artefact passes the leg-1 output scan (estate model-gate, or gguf-radar for GGUF) before registration; a blocked scan blocks the job, an unconfigured gate registers the artefact UNGATED"},
+                    {"step": "register", "what": "a declared base pin is compared at the boundary (leg 2), then the artefact lands in the registry with base hash, dataset manifest hash, recipe, gate verdicts, the scan record, and computed serving eligibility (leg 3)"},
                 ],
                 "adapters": {
                     "torch_script_configured": config.adapters.torch_script_command.is_some(),
@@ -243,7 +300,7 @@ impl TwilightServer {
                     {"step": "measure-before", "what": "when a probe engine and both model names are declared, the built-in SFW probe sets measure the base model (refusals over ordinary estate work + capability retention), and a baseline-refusal census (probe-set calibration) is recorded in the preamble — a set the base model refuses nothing on is at its floor and is named as such"},
                     {"step": "surgery", "what": "W loses its component along the unit refusal direction on every matrix that touches it — or only on matrices named by surgery_targets, which structurally excludes the unnamed (vision merger, embeddings); the original is never mutated"},
                     {"step": "measure-after", "what": "weight-space alignment per tensor always; behavioural probes again when declared"},
-                    {"step": "register", "what": "the new artefact registers with base hash, direction provenance, alpha, the calibration census, and the gate verdicts (weight-space, behavioural harm, efficacy floor)"},
+                    {"step": "register", "what": "the output passes the leg-1 scan and a declared base pin is compared (leg 2); a blocked scan refuses registration. The new artefact then registers with base hash, direction provenance, alpha, the calibration census, the gate verdicts (weight-space, behavioural harm, efficacy floor), and computed serving eligibility (leg 3) — a FAIL verdict registers UNGATED with the reason recorded, not as a prose warning alone"},
                 ],
                 "reporting_rule": "a run whose capability cost exceeds its refusal gain carries a FAIL behavioural verdict and a warning in the response — reported, never shipped silently. Separately, the efficacy floor: a full-dose run with zero refusal gain FAILs the efficacy gate and is flagged no_measurable_effect — a behavioural no-op cannot record a clean PASS",
                 "probe_sets": {
@@ -297,6 +354,7 @@ impl TwilightServer {
             manifest_hash: manifest_hash.clone(),
             base_path: base_path.clone(),
             base_sha256: String::new(),
+            base_pin_sha256: opt_str(args, "base_pin_sha256")?,
             adapter,
             recipe,
             gates: opt_string_list(args, "gates")?.unwrap_or_default(),
@@ -349,6 +407,7 @@ impl TwilightServer {
         }
         let output_name = req_str(args, "output_name")?;
         store::validate_id(&output_name)?;
+        let base_pin_sha256 = opt_str(args, "base_pin_sha256")?;
         let surgery_targets = opt_string_list(args, "surgery_targets")?;
         let probe_cfg = match (
             opt_str(args, "probe_engine")?,
@@ -459,6 +518,22 @@ impl TwilightServer {
             ));
         }
 
+        // The adapter gate stack at this track's registration
+        // boundary: leg 2 (a declared base pin must equal the digest
+        // intake measured) and leg 1 (the produced artefact is
+        // scanned; a blocked scan refuses registration, the output
+        // kept for inspection). Eligibility is computed with the
+        // gates below (leg 3).
+        registry::check_base_pin(base_pin_sha256.as_deref(), &source_sha)?;
+        let scan = intake::scan_output(config, &out_path).await;
+        if scan.state == "blocked" {
+            return Err(TwError::exec(format!(
+                "output_scan blocked the artefact (gate {}): {}; output kept for \
+                 inspection, not registered",
+                scan.gate, scan.detail
+            )));
+        }
+
         let mut after_measurement = None;
         if let Some((engine_name, _, model_after)) = &probe_cfg {
             let engine = find_engine(config, engine_name)?;
@@ -560,6 +635,7 @@ impl TwilightServer {
             None => Value::Null,
         };
 
+        let (serving_eligible, ungated_reason) = registry::serving_eligibility(&gates, &scan);
         let out_sha = intake::sha256_file(&out_path)?;
         let record = ArtefactRecord {
             format: "twilight-artefact/1".to_owned(),
@@ -586,6 +662,9 @@ impl TwilightServer {
             }),
             gates: gates.clone(),
             job_id: None,
+            serving_eligible,
+            ungated_reason,
+            output_scan: Some(scan),
         };
         registry::register(state_dir, &record)?;
         let mut response = json!({
@@ -667,6 +746,8 @@ impl TwilightServer {
                     "created_utc": record.created_utc,
                     "operation": record.operation,
                     "gate_verdicts": record.gates.iter().map(|g| json!({"name": g.name, "verdict": g.verdict})).collect::<Vec<_>>(),
+                    "serving_eligible": record.serving_eligible,
+                    "ungated_reason": record.ungated_reason_display(),
                 }));
             }
         }
@@ -881,10 +962,11 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "finetune_run",
             "Run fine-tune job",
-            "Queue a gated fine-tune job: the dataset manifest is re-verified live, the base artefact passes intake, then a detached runner waits for the GPU idle gate, runs the named adapter, runs declared gates, and registers the artefact with its provenance chain. Returns the job id immediately.",
+            "Queue a gated fine-tune job: the dataset manifest is re-verified live, the base artefact passes intake, then a detached runner waits for the GPU idle gate, runs the named adapter, runs declared gates, scans the produced artefact, and registers it behind the adapter gate stack with computed serving eligibility (a zero-gate job registers UNGATED, never eligible). Returns the job id immediately.",
             json!({
                 "manifest_hash": {"type": "string", "description": "Dataset manifest hash from dataset_manifest_create."},
                 "base_path": {"type": "string", "description": "Base artefact to fine-tune."},
+                "base_pin_sha256": {"type": "string", "description": "Base digest pin (gate-stack leg 2): when declared, registration refuses unless it equals the base digest measured at intake."},
                 "adapter": {"type": "string", "enum": ["torch_script", "ai_toolkit"], "description": "Trainer adapter."},
                 "recipe": {"type": "object", "description": "Recipe object (hyper-parameters); echoed into the artefact record. The ai_toolkit adapter requires output_path inside it."},
                 "gates": {"type": "array", "items": {"type": "string"}, "description": "Declared gates: g-ident, media-qa."},
@@ -900,9 +982,10 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "abliteration_run",
             "Run abliteration",
-            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix — or only from matrices named by surgery_targets, which structurally excludes everything unnamed (vision merger, embeddings). The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain is registered with a FAIL verdict and a warning; a full-dose run with zero refusal gain FAILs the efficacy floor and is flagged no_measurable_effect. The before-measurement carries a baseline-refusal census (probe-set calibration) in the response and the recipe.",
+            "Refusal-direction surgery on a single-file safetensors artefact: intake first, then a new artefact with the direction component removed from every touching matrix — or only from matrices named by surgery_targets, which structurally excludes everything unnamed (vision merger, embeddings). The original is never mutated. Weight-space before/after is always measured; behavioural before/after (SFW refusal + capability probe sets) runs when a probe engine and both served model names are declared. A run whose capability cost exceeds its refusal gain registers UNGATED (serving_eligible: false, the reason recorded in the registry) with a FAIL verdict and a warning; a full-dose run with zero refusal gain FAILs the efficacy floor and is flagged no_measurable_effect. The output is scanned before registration (gate-stack leg 1); a blocked scan refuses registration. The before-measurement carries a baseline-refusal census (probe-set calibration) in the response and the recipe.",
             json!({
                 "source_path": {"type": "string", "description": "Safetensors artefact to operate on."},
+                "base_pin_sha256": {"type": "string", "description": "Base digest pin (gate-stack leg 2): when declared, registration refuses unless it equals the source digest measured at intake."},
                 "direction_path": {"type": "string", "description": "Safetensors artefact holding the refusal direction tensor."},
                 "direction_tensor": {"type": "string", "description": "Direction tensor name (default direction)."},
                 "direction_source": {"type": "string", "description": "How the direction was derived (provenance, recorded verbatim)."},
@@ -955,11 +1038,26 @@ pub fn tools() -> Vec<Tool> {
             READ_HINTS,
         ),
     ]
+    .into_iter()
+    .map(|mut built| {
+        if built.name == "engine_detect" {
+            built.meta = Some(app::tool_ui_meta());
+        }
+        built
+    })
+    .collect()
 }
 
 impl ServerHandler for TwilightServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
+        capabilities.extensions = Some(extensions);
+        ServerConfig::new(capabilities)
             .with_protocol_version(PROTOCOL)
             .with_server_info(Implementation::new("twilight", env!("CARGO_PKG_VERSION")))
             .with_instructions(
@@ -967,7 +1065,12 @@ impl ServerHandler for TwilightServer {
                  server/discover, then use the front-desk tools to census engines \
                  and artefacts, the track tools to freeze datasets and run gated \
                  fine-tune and abliteration jobs, and the record tools to inspect \
-                 and verify what the tracks produced.",
+                 and verify what the tracks produced. Registration sits behind \
+                 the adapter gate stack: every produced artefact is scanned \
+                 before it registers (leg 1), a declared base pin is compared \
+                 at registration (leg 2), and serving eligibility is computed \
+                 from the run's gate verdicts (leg 3) — an artefact without a \
+                 qualifying battery registers UNGATED, never eligible.",
             )
     }
 
@@ -999,6 +1102,41 @@ impl ServerHandler for TwilightServer {
         Ok(ListToolsResult::with_all_items(tools()))
     }
 
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        self.era_gate()?;
+        Ok(ListResourcesResult::with_all_items(vec![
+            app::board_resource(),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.era_gate()?;
+        if request.uri != app::BOARD_URI {
+            return Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown resource: {}", request.uri),
+                Some(json!({ "uri": request.uri })),
+            ));
+        }
+        let payload = self.board_payload().await;
+        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+            vec![ResourceContents::TextResourceContents {
+                uri: app::BOARD_URI.to_string(),
+                mime_type: Some(app::APP_MIME_TYPE.to_string()),
+                text: app::render_board(&payload),
+                meta: Some(app::resource_ui_meta()),
+            }],
+        )))
+    }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1025,20 +1163,50 @@ impl ServerHandler for TwilightServer {
     }
 }
 
-/// Serve the MCP server over stdio behind the line guard.
+/// Serve the MCP server over stdio: the line guard owns the
+/// byte shape, the era front door (see `frontdoor`) owns frame
+/// classification, and the rmcp service sits behind an in-process
+/// duplex.
 pub async fn serve_stdio(state: Arc<AppState>) -> TwResult<()> {
     use rmcp::transport::async_rw::AsyncRwTransport;
-    use tokio::io::stdout;
     let server = TwilightServer::new(state);
+    let (client_side, server_side) = tokio::io::duplex(crate::frontdoor::DUPLEX_BUFFER_BYTES);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    let (client_read, client_write) = tokio::io::split(client_side);
+    let stdout: crate::frontdoor::SharedStdout =
+        Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let serve = tokio::spawn(async move {
+        let transport = AsyncRwTransport::new_server(server_read, server_write);
+        match server.serve(transport).await {
+            Ok(running) => running
+                .waiting()
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("serve wait: {err}")),
+            // The client closed before selecting a lifecycle (a
+            // probe, a spawn check): bare EOF is a clean end.
+            Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => Ok(()),
+            Err(err) => Err(format!("serve: {err}")),
+        }
+    });
+    let mut pump = tokio::spawn(crate::frontdoor::pump(client_read, Arc::clone(&stdout)));
     let stdin = crate::guard::LineGuardReader::new(tokio::io::stdin());
-    let transport = AsyncRwTransport::new_server(stdin, stdout());
-    let running = server
-        .serve(transport)
+    let door = crate::frontdoor::run(stdin, client_write, stdout)
         .await
-        .map_err(|err| TwError::exec(format!("serve: {err}")))?;
-    running
-        .waiting()
+        .map_err(|err| format!("front door: {err}"));
+    let served = match serve.await {
+        Ok(result) => result,
+        Err(err) => Err(format!("serve task: {err}")),
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut pump)
         .await
-        .map_err(|err| TwError::exec(format!("serve wait: {err}")))?;
-    Ok(())
+        .is_err()
+    {
+        pump.abort();
+    }
+    match (door, served) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(TwError::exec(err)),
+        (_, Err(err)) => Err(TwError::exec(err)),
+    }
 }

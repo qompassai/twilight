@@ -22,9 +22,11 @@
 #![forbid(unsafe_code)]
 
 pub mod abliterate;
+pub mod app;
 pub mod census;
 pub mod config;
 pub mod errors;
+pub mod frontdoor;
 pub mod guard;
 pub mod http;
 pub mod intake;
