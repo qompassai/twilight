@@ -344,9 +344,34 @@ impl Config {
     }
 }
 
-/// The default config location: `~/.config/twilight/twilight.toml`.
+/// The default config location:
+/// `$XDG_CONFIG_HOME/twilight/twilight.toml`, resolving
+/// XDG_CONFIG_HOME env-first and falling back to
+/// `~/.config/twilight/twilight.toml` when it is unset or empty.
 pub fn default_config_path() -> PathBuf {
-    expand_home("~/.config/twilight/twilight.toml")
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    xdg_config_path(xdg.as_deref(), home.as_deref())
+}
+
+/// The default config path for the given homes (pure, for tests):
+/// `<config-home>/twilight/twilight.toml`, where the config home is
+/// `$XDG_CONFIG_HOME` when set and non-empty, else `$HOME/.config`.
+fn xdg_config_path(xdg: Option<&str>, home: Option<&str>) -> PathBuf {
+    match xdg {
+        Some(dir) if !dir.is_empty() => {
+            PathBuf::from(dir).join("twilight").join("twilight.toml")
+        }
+        _ => match home {
+            Some(home) => PathBuf::from(home)
+                .join(".config")
+                .join("twilight")
+                .join("twilight.toml"),
+            None => PathBuf::from(".config")
+                .join("twilight")
+                .join("twilight.toml"),
+        },
+    }
 }
 
 /// Expand a leading `~` against `$HOME`. Other paths pass through.
@@ -362,6 +387,21 @@ pub fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdg_config_path_prefers_xdg_home() {
+        assert_eq!(
+            xdg_config_path(Some("/xdg"), Some("/home/u")),
+            PathBuf::from("/xdg/twilight/twilight.toml")
+        );
+    }
+
+    #[test]
+    fn xdg_config_path_falls_back_to_home_config() {
+        let want = PathBuf::from("/home/u/.config/twilight/twilight.toml");
+        assert_eq!(xdg_config_path(None, Some("/home/u")), want);
+        assert_eq!(xdg_config_path(Some(""), Some("/home/u")), want);
+    }
 
     #[test]
     fn unknown_key_is_refused() {
