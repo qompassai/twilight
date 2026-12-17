@@ -4,7 +4,8 @@
 //! (`--tui`), and the detached job runner (`job-runner --job <id>`),
 //! spawned by the server for fine-tune jobs. `--version` prints the
 //! crate version; the version of record lives in `CITATION.cff` and a
-//! contract test keeps every surface in agreement with it.
+//! contract test keeps every surface in agreement with it. `paths`
+//! is the XDG doctor verb (install mode + resolved paths).
 
 #![forbid(unsafe_code)]
 
@@ -16,12 +17,13 @@ use twilight::errors::{TwError, TwResult};
 use twilight::{AppState, jobs, server, tui};
 
 fn usage() -> &'static str {
-    "usage: twilight [--config <path>] [--tui] [--version] [job-runner --job <id>]"
+    "usage: twilight [--config <path>] [--tui] [--version] [paths] [job-runner --job <id>]"
 }
 
 fn run(argv: &[String]) -> TwResult<ExitCode> {
     let mut config_path: Option<PathBuf> = None;
     let mut want_tui = false;
+    let mut want_paths = false;
     let mut job_id: Option<String> = None;
     let mut idx = 0;
     while idx < argv.len() {
@@ -31,6 +33,7 @@ fn run(argv: &[String]) -> TwResult<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             "--tui" => want_tui = true,
+            "paths" => want_paths = true,
             "--config" => {
                 idx += 1;
                 let Some(path) = argv.get(idx) else {
@@ -64,6 +67,10 @@ fn run(argv: &[String]) -> TwResult<ExitCode> {
     {
         config_path = Some(PathBuf::from(env_path));
     }
+    if want_paths {
+        print_paths(config_path.as_deref())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let state = Arc::new(AppState::load(config_path.as_deref())?);
     if let Some(job_id) = job_id {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -88,6 +95,49 @@ fn run(argv: &[String]) -> TwResult<ExitCode> {
         .map_err(|err| TwError::exec(format!("runtime: {err}")))?;
     runtime.block_on(server::serve_stdio(state))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The `paths` doctor verb (xdg-standard/1 section 2.2): print,
+/// per category, the install mode, the resolved absolute path,
+/// and the rule step that decided it. Read-only: creates nothing
+/// (in particular, it does not create the state layout).
+fn print_paths(explicit: Option<&std::path::Path>) -> TwResult<()> {
+    let config = twilight::config::Config::load(explicit)?;
+    let (mode, rule) = twilight::config::install_mode();
+    println!("install_mode: {mode} (decided by: {rule})");
+    let config_path = match explicit {
+        Some(path) => Some(path.to_path_buf()),
+        None => {
+            let default = twilight::config::default_config_path();
+            if default.exists() {
+                Some(default)
+            } else {
+                None
+            }
+        }
+    };
+    match &config_path {
+        Some(path) => println!(
+            "config: {} (mode: {mode}, source: {})",
+            path.display(),
+            if explicit.is_some() {
+                "--config flag / TWILIGHT_CONFIG"
+            } else {
+                "xdg config home"
+            }
+        ),
+        None => println!("config: none (no config file; compiled defaults apply)"),
+    }
+    let (state, source) = if config.state_dir.is_some() {
+        (config.state_dir(), "config file state_dir")
+    } else {
+        (config.state_dir(), "compiled default (xdg state home)")
+    };
+    println!("state: {} (mode: {mode}, source: {source})", state.display());
+    println!("data: not-applicable (datasets live under operator-named dataset_roots)");
+    println!("cache: not-applicable");
+    println!("runtime: not-applicable");
+    Ok(())
 }
 
 fn main() -> ExitCode {
