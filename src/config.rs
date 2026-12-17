@@ -303,11 +303,16 @@ impl Config {
         Ok(())
     }
 
-    /// The resolved state directory (`~` expanded).
+    /// The resolved state directory (`~` expanded). An explicit
+    /// `state_dir` in the config file wins; otherwise the compiled
+    /// default is the XDG state home (xdg-standard/1: twilight's
+    /// manifests, artefacts, jobs, and outputs are state-class
+    /// content — the pre-2026-12-16 default resolved them into
+    /// the data home, the T3 conflation this cure removes).
     pub fn state_dir(&self) -> PathBuf {
         match &self.state_dir {
             Some(dir) => expand_home(dir),
-            None => expand_home("~/.local/share/twilight"),
+            None => default_state_home(),
         }
     }
 
@@ -344,6 +349,94 @@ impl Config {
     }
 }
 
+/// Install mode (xdg-standard/1 section 2.2), decided once by
+/// this ordered rule: (1) the `TWILIGHT_INSTALL_MODE` operator
+/// override, (2) a systemd directory declaration present in the
+/// environment, (3) euid (0 = system, anything else = user).
+/// Returns the mode and the rule step that decided it.
+pub fn install_mode() -> (&'static str, &'static str) {
+    mode_from(
+        std::env::var("TWILIGHT_INSTALL_MODE").ok(),
+        std::env::var_os("CONFIGURATION_DIRECTORY").is_some()
+            || std::env::var_os("STATE_DIRECTORY").is_some()
+            || std::env::var_os("CACHE_DIRECTORY").is_some()
+            || std::env::var_os("RUNTIME_DIRECTORY").is_some(),
+        real_uid(),
+    )
+}
+
+/// Pure mode decision, for tests.
+fn mode_from(
+    override_mode: Option<String>,
+    systemd_declared: bool,
+    euid: u32,
+) -> (&'static str, &'static str) {
+    match override_mode.as_deref() {
+        Some("system") => return ("system", "override TWILIGHT_INSTALL_MODE"),
+        Some("user") => return ("user", "override TWILIGHT_INSTALL_MODE"),
+        _ => {}
+    }
+    if systemd_declared {
+        return ("system", "systemd directory declaration");
+    }
+    if euid == 0 {
+        ("system", "euid 0")
+    } else {
+        ("user", "euid non-zero")
+    }
+}
+
+/// The process's real uid, read from /proc (Linux); a read
+/// failure reads as non-root, matching the rootless default.
+fn real_uid() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("Uid:"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|field| field.parse::<u32>().ok())
+        })
+        .unwrap_or(1)
+}
+
+/// The compiled default state home: system mode is
+/// `/var/lib/twilight`; user mode is `$XDG_STATE_HOME/twilight`
+/// when the variable is set absolute and non-empty, else
+/// `~/.local/state/twilight`.
+pub fn default_state_home() -> PathBuf {
+    let (mode, _) = install_mode();
+    state_home_from(
+        mode,
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Pure state-home resolution, for tests.
+fn state_home_from(
+    mode: &str,
+    xdg_state: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if mode == "system" {
+        return PathBuf::from("/var/lib/twilight");
+    }
+    if let Some(xdg) = xdg_state {
+        let path = PathBuf::from(&xdg);
+        if path.is_absolute() {
+            return path.join("twilight");
+        }
+    }
+    match home {
+        Some(home) => PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("twilight"),
+        None => PathBuf::from(".local/state/twilight"),
+    }
+}
+
 /// The default config location: `~/.config/twilight/twilight.toml`.
 pub fn default_config_path() -> PathBuf {
     expand_home("~/.config/twilight/twilight.toml")
@@ -364,6 +457,60 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn state_home_default_is_the_xdg_state_home() {
+        use std::ffi::OsString;
+        assert_eq!(
+            state_home_from("user", None, Some(OsString::from("/home/u"))),
+            PathBuf::from("/home/u/.local/state/twilight")
+        );
+        assert_eq!(
+            state_home_from(
+                "user",
+                Some(OsString::from("/scratch/state")),
+                Some(OsString::from("/home/u"))
+            ),
+            PathBuf::from("/scratch/state/twilight")
+        );
+        // A relative XDG_STATE_HOME is ignored, per the XDG spec.
+        assert_eq!(
+            state_home_from(
+                "user",
+                Some(OsString::from("relative/state")),
+                Some(OsString::from("/home/u"))
+            ),
+            PathBuf::from("/home/u/.local/state/twilight")
+        );
+        assert_eq!(
+            state_home_from("system", None, Some(OsString::from("/home/u"))),
+            PathBuf::from("/var/lib/twilight")
+        );
+        // The data home must never be the default again (T3).
+        let config = Config::default();
+        assert!(
+            config
+                .state_dir()
+                .components()
+                .all(|c| c.as_os_str() != "share"),
+            "default state_dir regressed into a share/ home: {}",
+            config.state_dir().display()
+        );
+    }
+
+    #[test]
+    fn install_mode_rule_order() {
+        assert_eq!(
+            mode_from(Some("user".to_string()), true, 0),
+            ("user", "override TWILIGHT_INSTALL_MODE")
+        );
+        assert_eq!(
+            mode_from(None, true, 1000),
+            ("system", "systemd directory declaration")
+        );
+        assert_eq!(mode_from(None, false, 0), ("system", "euid 0"));
+        assert_eq!(mode_from(None, false, 1000), ("user", "euid non-zero"));
+    }
+
     fn unknown_key_is_refused() {
         let parsed: Result<Config, _> = toml::from_str("bogus_key = 1\n");
         assert!(parsed.is_err());
